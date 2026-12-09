@@ -1,0 +1,265 @@
+import { $, esc, api, jsonReq, toast, nav, uiConfirm } from './core.js';
+import { loadFlows } from './flows.js';
+import { getActiveProject, loadProjects } from './projects.js';
+
+let activeCliSessionId = null;
+let cliRunning = false;
+let cliConfig = { defaultProvider: '', defaultModels: {} };
+let cliProviders = [];
+
+function setCliRunningUI(isRunning) {
+  cliRunning = isRunning;
+  if ($('agentCliStartBtn')) $('agentCliStartBtn').disabled = isRunning;
+  $('agentCliStopBtn')?.classList.toggle('hidden', !isRunning);
+  if ($('agentCliModeSelect')) $('agentCliModeSelect').disabled = isRunning;
+  if ($('agentCliGoal')) $('agentCliGoal').disabled = isRunning;
+}
+
+function getGlobalAgentSelection() {
+  const preferred =
+    (cliConfig.defaultProvider && cliProviders.find((p) => p.id === cliConfig.defaultProvider && p.available)) ||
+    cliProviders.find((p) => p.available) ||
+    cliProviders[0] ||
+    { id: cliConfig.defaultProvider || 'claude', name: cliConfig.defaultProvider || 'Claude Code' };
+  const model = cliConfig.defaultModels?.[preferred.id] || '';
+  return { provider: preferred.id, providerName: preferred.name, model };
+}
+
+function populateSelectModels(sel, providerId, selectedModel = '') {
+  if (!sel) return;
+  const prov = cliProviders.find((p) => p.id === providerId);
+  const models = prov?.models || [{ id: '', label: '默认（跟随 CLI 配置）' }];
+  sel.innerHTML = '';
+  for (const m of models) {
+    const opt = document.createElement('option');
+    opt.value = m.id;
+    opt.textContent = m.label || m.id || '默认';
+    sel.appendChild(opt);
+  }
+  const target = selectedModel ?? '';
+  if (target && !models.some((m) => m.id === target)) {
+    const customOpt = document.createElement('option');
+    customOpt.value = target;
+    customOpt.textContent = `${target}（已保存）`;
+    sel.appendChild(customOpt);
+  }
+  sel.value = target;
+}
+
+function syncWorkbenchAndSettingsAgentUI() {
+  const { provider, providerName, model } = getGlobalAgentSelection();
+  const labelText = `⚡ 全局 Agent：${providerName}${model ? ` · ${model}` : ' · 默认模型'}`;
+
+  const pill = $('workbenchAgentPill');
+  if (pill) pill.textContent = `${labelText} ⚙`;
+
+  const modalLabel = $('agentCliActiveGlobalLabel');
+  if (modalLabel) modalLabel.textContent = labelText;
+
+  const setProv = $('settingsAgentProvider');
+  if (setProv) {
+    if (cliProviders.length) {
+      setProv.innerHTML = '';
+      for (const p of cliProviders) {
+        const opt = document.createElement('option');
+        opt.value = p.id;
+        const ver = p.version ? ` (${p.version.slice(0, 24)})` : ' (未安装)';
+        opt.textContent = `${p.available ? '✅' : '⚪'} ${p.name}${ver}`;
+        opt.disabled = !p.available && p.id !== provider;
+        setProv.appendChild(opt);
+      }
+    }
+    setProv.value = provider;
+    populateSelectModels($('settingsAgentModel'), provider, cliConfig.defaultModels?.[provider] || '');
+  }
+}
+
+export async function loadAgentCliProvidersUI() {
+  try {
+    const provRes = await api('/api/agent-cli/providers');
+    cliProviders = provRes.providers || [];
+    cliConfig = provRes.config || { defaultProvider: '', defaultModels: {} };
+    syncWorkbenchAndSettingsAgentUI();
+  } catch {
+    /* ignore */
+  }
+}
+
+function appendCliLog(kind, text) {
+  const pre = $('agentCliLog');
+  if (!pre) return;
+  const span = document.createElement('span');
+  if (kind === 'tool') span.style.color = '#60a5fa';
+  else if (kind === 'stderr') span.style.color = '#f87171';
+  else if (kind === 'result') span.style.color = '#34d399';
+  else span.style.color = '#e2e8f0';
+  span.textContent = text;
+  pre.appendChild(span);
+  pre.scrollTop = pre.scrollHeight;
+}
+
+export async function openAgentCliModal({ defaultMode = null, goal = null, autoStart = false } = {}) {
+  $('agentCliModal').classList.remove('hidden');
+  const activeProj = getActiveProject();
+  if (activeProj && !cliRunning) {
+    if (activeProj.appIds?.[0]) $('agentCliAppId').value = activeProj.appIds[0];
+    if (activeProj.repoPath) $('agentCliCwd').value = activeProj.repoPath;
+    if ($('agentCliProjHint')) {
+      $('agentCliProjHint').textContent = `📁 项目：${activeProj.name}（${activeProj.memoryCount || 0} 条记忆${activeProj.repoPath ? ' · 已关联源码' : ''}）`;
+    }
+  } else if ($('agentCliProjHint')) {
+    $('agentCliProjHint').textContent = '未选择项目（顶栏可切换项目以注入源码与进化记忆）';
+  }
+  if (defaultMode && !cliRunning && $('agentCliModeSelect')) {
+    $('agentCliModeSelect').value = defaultMode;
+  }
+  if (goal && !cliRunning && $('agentCliGoal')) {
+    $('agentCliGoal').value = goal;
+  }
+
+  try {
+    const [provRes, hintsRes] = await Promise.all([
+      api('/api/agent-cli/providers'),
+      api('/api/ai/explore/app-hints').catch(() => ({ appIds: [] })),
+    ]);
+    cliProviders = provRes.providers || [];
+    cliConfig = provRes.config || { defaultProvider: '', defaultModels: {} };
+    syncWorkbenchAndSettingsAgentUI();
+
+    const dl = $('exploreAppHints');
+    if (dl && (hintsRes.appIds || []).length && !dl.children.length) {
+      for (const id of hintsRes.appIds) {
+        const opt = document.createElement('option');
+        opt.value = id;
+        dl.appendChild(opt);
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+
+  if (autoStart && !cliRunning && $('agentCliGoal')?.value.trim()) {
+    startAgentCli();
+  } else {
+    setTimeout(() => $('agentCliGoal')?.focus(), 40);
+  }
+}
+
+export async function closeAgentCliModal() {
+  if (cliRunning && activeCliSessionId) {
+    if (!(await uiConfirm('Agent CLI 正在运行中，关闭将同时中止任务，确定吗？', { title: '⚠️ 中止 Agent 任务', okText: '中止并关闭', danger: true }))) return;
+    stopAgentCli();
+  }
+  $('agentCliModal').classList.add('hidden');
+}
+
+async function startAgentCli() {
+  const goal = $('agentCliGoal').value.trim();
+  if (!goal) {
+    toast('请先填写任务指令');
+    $('agentCliGoal').focus();
+    return;
+  }
+  if (!cliProviders.length) await loadAgentCliProvidersUI();
+  const { provider, providerName, model } = getGlobalAgentSelection();
+  const mode = $('agentCliModeSelect').value;
+  const activeProj = getActiveProject();
+  const appId = $('agentCliAppId').value.trim() || activeProj?.appIds?.[0] || '';
+  const cwd = $('agentCliCwd').value.trim();
+
+  $('agentCliLog').innerHTML = '';
+  appendCliLog(
+    'tool',
+    `⚡ 正在拉起全局 Agent：${providerName}${model ? ` (${model})` : ''} · 已挂载 device-qa MCP${activeProj ? ` + 项目「${activeProj.name}」记忆与源码` : ''}\n`,
+  );
+  $('agentCliStatusBadge').textContent = `运行中（${providerName}${model ? ` · ${model}` : ''}）…`;
+  setCliRunningUI(true);
+
+  try {
+    const res = await api('/api/agent-cli/run', jsonReq('POST', {
+      provider,
+      mode,
+      goal,
+      appId,
+      projectId: activeProj?.id || null,
+      cwd: cwd || null,
+      model,
+      platform: $('optPlatform').value,
+      device: $('deviceSelect').value || null,
+    }));
+    activeCliSessionId = res.sessionId;
+  } catch (err) {
+    setCliRunningUI(false);
+    $('agentCliStatusBadge').textContent = '启动失败';
+    appendCliLog('stderr', `启动失败：${err.message}\n`);
+    toast('启动 Agent CLI 失败：' + err.message);
+  }
+}
+
+async function stopAgentCli() {
+  if (!activeCliSessionId) return;
+  try {
+    await api(`/api/agent-cli/${encodeURIComponent(activeCliSessionId)}/stop`, jsonReq('POST', {}));
+    appendCliLog('stderr', '\n■ 已发送中止信号…\n');
+  } catch {
+    /* ignore */
+  }
+}
+
+export function handleAgentCliEvent(ev) {
+  if (!ev || (activeCliSessionId && ev.sessionId !== activeCliSessionId)) return;
+  if (ev.type === 'log') {
+    appendCliLog(ev.kind || 'stdout', ev.text || '');
+  } else if (ev.type === 'done') {
+    setCliRunningUI(false);
+    activeCliSessionId = null;
+    const ok = ev.state === 'done';
+    const memNote = ev.learnedCount ? ` · 🧠 沉淀 ${ev.learnedCount} 条新记忆` : '';
+    $('agentCliStatusBadge').textContent = ok
+      ? `✅ 任务完成（退出码 ${ev.exitCode ?? 0}${memNote}）`
+      : ev.state === 'canceled'
+        ? '■ 已手动中止'
+        : `❌ 异常结束（退出码 ${ev.exitCode ?? '?'}）`;
+    if (ok) {
+      loadFlows();
+      if (ev.learnedCount) loadProjects();
+      toast(`⚡ Agent CLI 任务完成${memNote}`);
+    }
+  }
+}
+
+$('agentCliStartBtn')?.addEventListener('click', startAgentCli);
+$('agentCliStopBtn')?.addEventListener('click', stopAgentCli);
+$('agentCliCloseBtn')?.addEventListener('click', closeAgentCliModal);
+$('agentCliModalBg')?.addEventListener('click', closeAgentCliModal);
+$('agentCliGotoSettingsBtn')?.addEventListener('click', () => {
+  $('agentCliModal')?.classList.add('hidden');
+  nav.switchView?.('settings');
+});
+$('workbenchAgentPill')?.addEventListener('click', () => nav.switchView?.('settings'));
+$('settingsOpenAgentCliBtn')?.addEventListener('click', () => openAgentCliModal());
+$('settingsAgentProvider')?.addEventListener('change', () => {
+  const prov = $('settingsAgentProvider').value;
+  populateSelectModels($('settingsAgentModel'), prov, cliConfig.defaultModels?.[prov] || '');
+});
+$('saveSettingsAgentBtn')?.addEventListener('click', async () => {
+  const provider = $('settingsAgentProvider').value;
+  const model = $('settingsAgentModel').value;
+  try {
+    const res = await api('/api/agent-cli/config', jsonReq('PUT', {
+      defaultProvider: provider,
+      defaultModels: { [provider]: model },
+    }));
+    cliConfig = res.config || cliConfig;
+    syncWorkbenchAndSettingsAgentUI();
+    toast(`💾 全局默认 Agent 已保存：${provider}${model ? `（${model}）` : '（默认模型）'}`);
+  } catch (err) {
+    toast('保存失败：' + err.message);
+  }
+});
+$('agentCliClearLogBtn')?.addEventListener('click', () => {
+  $('agentCliLog').innerHTML = '';
+});
+$('agentCliGoal')?.addEventListener('keydown', (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !cliRunning) startAgentCli();
+});

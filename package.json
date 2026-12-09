@@ -1,0 +1,18 @@
+{
+  "name": "idevice-qa",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "iDeviceQa · 基于 agent-device 的移动端自动化测试工作台与 MCP 服务",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/index.mjs",
+    "dev": "node --watch src/index.mjs",
+    "mcp": "node src/mcp.mjs",
+    "doctor": "node src/doctor.mjs",
+    "lint:flows": "node src/doctor.mjs --lint-flows",
+    "selftest": "node selftest/run.mjs"
+  }
+}

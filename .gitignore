@@ -1,0 +1,21 @@
+# 运行产物与本机状态（不入库）
+runs/
+*.log
+.DS_Store
+.vscode/
+node_modules/
+
+# 本机配置与敏感密钥（请从 config.example.json 复制为 config.json）
+config.json
+config.local.json
+projects.json
+app-knowledge.json
+ai-step-cache.json
+agent-cli-config.json
+automation.json
+profiles.json
+notifications.json
+
+# 本机业务用例脚本（仅保留示例目录入库）
+flows/*
+!flows/examples/

@@ -1,0 +1,7 @@
+# 示例脚本：请将 com.example.app 替换为你的应用 Bundle ID / Package Name
+open com.example.app --relaunch
+wait 'label="首页"' 15000
+press 'label="我的"'
+ai-assert "已进入个人中心页面，页面内容正常显示，非白屏或报错页"
+screenshot
+close

@@ -1,0 +1,25 @@
+{
+  "port": 4599,
+  "host": "127.0.0.1",
+  "token": null,
+  "agentDeviceBin": "agent-device",
+  "flowsDir": "flows",
+  "runsDir": "runs",
+  "engine": "auto",
+  "maxRuns": 100,
+  "maxRunsDiskMB": 2048,
+  "defaultTimeoutMs": 900000,
+  "flowTimeoutMs": 120000,
+  "retries": 0,
+  "platform": "ios",
+  "device": null,
+  "callbackTimeoutMs": 5000,
+  "ai": {
+    "enabled": false,
+    "baseUrl": "https://api.openai.com/v1",
+    "apiKey": null,
+    "model": "gpt-4o-mini",
+    "maxHealsPerFlow": 5,
+    "timeoutMs": 30000
+  }
+}

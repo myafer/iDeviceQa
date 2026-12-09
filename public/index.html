@@ -1,0 +1,893 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>iDeviceQa · 移动端自动化自测工作台</title>
+<link rel="stylesheet" href="/app.css" />
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">QA</span>
+      <div>
+        <h1>iDeviceQa</h1>
+        <div class="sub" id="engineLine">移动端自动化自测工作台</div>
+      </div>
+    </div>
+
+    <div class="row gap-xs" style="margin-left:4px">
+      <button class="ghost mini" id="projectPickerBtn" title="点击打开项目列表，切换或管理项目" style="height:28px; padding:0 10px; font-size:12px; max-width:190px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">📁 全部项目 ▾</button>
+    </div>
+
+    <nav class="nav-tabs" id="mainNav">
+      <button class="nav-tab active" data-view="workbench">工作台</button>
+      <button class="nav-tab" data-view="automation">自动运行 <span class="pill" id="autoCount">0</span></button>
+      <button class="nav-tab" data-view="diff">视觉对比</button>
+      <button class="nav-tab" data-view="stats">统计看板</button>
+    </nav>
+
+    <div class="topbar-right">
+      <div class="runner-pill" id="runnerPill">
+        <span class="dot on" id="stateDot"></span>
+        <span id="runnerLine">空闲</span>
+        <button class="danger mini hidden" id="headerCancelBtn">取消</button>
+      </div>
+      <button class="ghost mini nav-tab" id="settingsTopBtn" data-view="settings" title="设置与 MCP 接入">⚙ 设置</button>
+      <button class="ghost mini" id="themeToggleBtn" title="切换浅色 / 深色 / 跟随系统">🌙</button>
+    </div>
+  </header>
+
+  <!-- ══ 视图 1：工作台 ═══════════════════════════════════════════════ -->
+  <main class="view active" id="view-workbench">
+    <div class="workbench-grid">
+      <!-- 左栏：项目用例树 & 批量运行 -->
+      <aside class="pane pane-left">
+        <div class="pane-head">
+          <span class="pane-title" id="sidebarProjectTitle">📁 项目用例</span>
+          <div class="row gap-xs">
+            <button class="ghost mini" id="sidebarProjectMemBtn" title="查看/管理当前项目代码路径与自我进化记忆">🧠 记忆</button>
+            <button class="ghost mini" id="newFolderBtn" title="在当前项目下新建文件夹">📁+</button>
+            <button class="mini" id="newFlowBtn">＋ 新建</button>
+          </div>
+        </div>
+        <div id="sidebarProjectMeta" class="small muted" style="padding:4px 10px 0; font-size:11px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis"></div>
+        <div class="ai-quick-bar">
+          <button class="ghost mini" id="agentCliBtn" title="调度本机 Claude Code / Codex / Qoder CLI（原生支持 Skills 与 MCP）">⚡ Agent</button>
+          <button class="ghost mini" id="aiExploreBtn" title="使用本机 Agent CLI 闭环真机探索并固化跨设备脚本">🧭 探索</button>
+          <button class="ghost mini" id="aiGenFlowBtn" title="根据自然语言快速生成脚本">🤖 生成</button>
+        </div>
+        <div class="row between small" style="padding:2px 10px 4px; gap:4px">
+          <button class="link-btn small" id="workbenchAgentPill" title="点击切换本机 Agent CLI 与模型" style="text-align:left; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">⚡ Agent：加载中…</button>
+        </div>
+        <div class="pane-search">
+          <input type="text" id="flowSearch" placeholder="搜索用例…" />
+        </div>
+        <div class="flow-tree" id="flowList"></div>
+        <div class="pane-foot">
+          <button class="mini full" id="runSelectedBtn" disabled>运行选中 (0)</button>
+          <div class="row between small muted" style="margin-top:6px">
+            <span id="flowHint">0 个用例</span>
+            <button class="link-btn small" id="selectAllFlowsBtn">全选</button>
+          </div>
+        </div>
+      </aside>
+      <div class="pane-resizer" id="resizerLeft" title="左右拖动调整左栏宽度（双击恢复默认）"></div>
+
+      <!-- 中栏：主角实时投屏 + 可按需展开的脚本源码 -->
+      <section class="pane pane-center">
+        <div class="toolbar">
+          <span class="path" id="currentPath" title="右键打开文件菜单">未选择用例</span>
+          <div class="row gap-xs" style="flex-shrink:0">
+            <div class="seg" id="centerViewSeg" title="切换主视图：实时投屏（默认）/ 脚本源码 / 分屏对照">
+              <button class="seg-btn active" data-cmode="mirror">📱 投屏</button>
+              <button class="seg-btn" data-cmode="code">📝 源码</button>
+              <button class="seg-btn" data-cmode="split">⊞ 分屏</button>
+            </div>
+            <button class="ghost mini hidden" id="saveBtn">保存 <kbd>⌘S</kbd></button>
+            <button class="ghost mini hidden" id="validateBtn">校验</button>
+            <div class="dropdown-wrap">
+              <button class="ghost mini" id="advRunMenuBtn" title="更多运行与优化操作">⚡ 进阶 ▾</button>
+              <div class="dropdown-menu hidden" id="advRunMenu">
+                <button class="dropdown-item" id="repeatRunBtn">🔁 稳定性压测 ×3</button>
+                <button class="dropdown-item" id="matrixRunBtn">⚡ 多设备并行矩阵跑</button>
+                <button class="dropdown-item" id="freezeAiBtn">🧊 固化 AI 缓存为确定性指令</button>
+              </div>
+            </div>
+            <button class="mini" id="runBtn">▶ 运行</button>
+            <button class="ghost mini" id="moreFlowBtn" title="更多文件操作（外部打开 / Finder / 重命名 / 删除）">⋯</button>
+          </div>
+        </div>
+
+        <div class="run-options-bar">
+          <label class="opt"><span>平台</span>
+            <select id="optPlatform">
+              <option value="ios">iOS</option>
+              <option value="android">Android</option>
+              <option value="macos">macOS</option>
+              <option value="web">Web</option>
+            </select>
+          </label>
+          <div class="row gap-xs" style="align-items:center">
+            <select id="deviceSelect" title="选择目标设备" style="max-width:190px"></select>
+            <button class="ghost mini" id="refreshDevicesBtn" title="刷新设备列表">↻</button>
+            <button class="ghost mini" id="quickCloseBtn" title="释放残留会话 (agent-device close)">释放会话</button>
+          </div>
+          <label class="opt check" title="步骤失败时唤醒 AI 清理弹窗或按知识库恢复现场"><input type="checkbox" id="optAiHeal" checked /> <span>🤖 AI自愈</span></label>
+          <label class="opt check" title="每次运行前先关闭残留会话再启动，避免上次停留的脏页面影响本次用例"><input type="checkbox" id="optCleanLaunch" checked /> <span>🧹 冷启动</span></label>
+          <label class="opt"><span>环境</span>
+            <select id="optProfile"><option value="">无预设</option></select>
+          </label>
+          <span class="grow"></span>
+          <button class="ghost mini" id="toggleMoreOptsBtn" title="展开/收起录屏、引擎、截图、重试等高级选项">⚙ 选项 ▾</button>
+          <button class="ghost mini hidden" id="runCursorBtn" title="单步执行光标所在行">⏭ 单步</button>
+        </div>
+
+        <div class="run-options-more hidden" id="runOptionsMore">
+          <label class="opt"><span>引擎</span>
+            <select id="optEngine">
+              <option value="steps">steps（步骤+录屏）</option>
+              <option value="auto">auto</option>
+              <option value="test">test（官方套件）</option>
+            </select>
+          </label>
+          <label class="opt"><span>截图</span>
+            <select id="optScreenshots">
+              <option value="key">关键步骤</option>
+              <option value="all">每步都截</option>
+              <option value="failure">仅失败与结束</option>
+              <option value="none">关闭</option>
+            </select>
+          </label>
+          <label class="opt check"><input type="checkbox" id="optRecordVideo" checked /> <span>录视频</span></label>
+          <label class="opt check" title="关闭后仅失败时保留 mp4，节省磁盘"><input type="checkbox" id="optKeepVideo" checked /> <span>通过也保留</span></label>
+          <label class="opt check" title="遇到步骤异常时记录告警截图并继续跑完后续步骤（核心步骤异常仍会判定用例失败，避免假绿）"><input type="checkbox" id="optContinueOnError" /> <span>失败继续</span></label>
+          <label class="opt"><span>重试</span>
+            <select id="optRetries">
+              <option value="0">0</option>
+              <option value="1">1</option>
+              <option value="2">2</option>
+            </select>
+          </label>
+        </div>
+
+        <!-- 中栏内容双区：默认大屏实时投屏（集成拾取/录制），点「📝 源码」或「⊞ 分屏」按需展开代码 -->
+        <div class="center-stage mode-mirror" id="centerStage">
+          <!-- 主角区：设备实时投屏 + 控件拾取 + 点按录制合一 -->
+          <div class="center-mirror-panel" id="paneLiveMirror">
+            <div class="mirror-bar">
+              <div class="row gap-xs">
+                <span class="live-dot paused" id="liveMirrorDot"></span>
+                <div class="seg" id="mirrorInteractSeg" style="background:#18181b; border-color:#27272a">
+                  <button class="seg-btn active" data-mmode="live" style="color:#e4e4e7">📺 直播</button>
+                  <button class="seg-btn" data-mmode="pick" style="color:#e4e4e7">🎯 拾取</button>
+                  <button class="seg-btn" data-mmode="record" style="color:#e4e4e7">⏺ 录制</button>
+                </div>
+                <span class="small" id="liveMirrorTitle" style="color:#a1a1aa; font-weight:500">设备实时画面</span>
+              </div>
+              <div class="row gap-xs" id="mirrorLiveControls">
+                <select id="liveMirrorFps" title="投屏帧率（运行用例时自动降频减负）" style="width:72px; padding:2px 5px; font-size:11px; background:#18181b; color:#e4e4e7; border-color:#27272a">
+                  <option value="3">3 FPS</option>
+                  <option value="5" selected>5 FPS</option>
+                  <option value="8">8 FPS</option>
+                </select>
+                <button class="ghost mini" id="liveMirrorPauseBtn" style="background:#18181b; color:#e4e4e7; border-color:#27272a" title="暂停/恢复实时流">⏸</button>
+              </div>
+              <div class="row gap-xs hidden" id="mirrorInspectControls">
+                <select id="pickActionSelect" style="width:88px; padding:2px 5px; font-size:11px; background:#18181b; color:#e4e4e7; border-color:#27272a" title="拾取后插入的命令">
+                  <option value="press">press</option>
+                  <option value="wait">wait</option>
+                  <option value="both">wait+press</option>
+                </select>
+                <button class="mini" id="captureScreenBtn">↻ 刷新控件</button>
+              </div>
+            </div>
+            <div class="inspector-quick hidden" id="mirrorInspectQuickBar" style="background:#111114; border-bottom:1px solid #27272a; padding:6px 10px">
+              <input type="text" id="quickCmdInput" placeholder="快捷执行，如 open com.example.app 或 fill ..." style="background:#18181b; color:#e4e4e7; border-color:#27272a" />
+              <button class="ghost mini" id="quickCmdRunBtn" style="background:#18181b; color:#e4e4e7; border-color:#27272a">执行</button>
+              <button class="ghost mini" data-qcmd="back" style="background:#18181b; color:#e4e4e7; border-color:#27272a">返回</button>
+              <button class="ghost mini" data-qcmd="home" style="background:#18181b; color:#e4e4e7; border-color:#27272a">Home</button>
+            </div>
+            <div class="mirror-stage" id="liveMirrorStage">
+              <img id="liveMirrorImg" class="hidden" alt="live device screen" />
+              <div id="liveMirrorEmpty" class="small muted" style="text-align:center; color:#a1a1aa">
+                正在连接设备实时画面…<br/>（iOS 模拟器 / Android 原生极速流）
+              </div>
+              <div class="inspector-stage hidden" id="inspectorStage" style="width:100%; height:100%; background:transparent; border:none">
+                <div class="empty-state" style="color:#a1a1aa">
+                  <div class="empty-icon">🎯</div>
+                  <div>正在拉取可点击控件树…</div>
+                </div>
+              </div>
+            </div>
+            <div class="inspector-meta small muted hidden" id="inspectorMeta" style="background:#111114; border-top:1px solid #27272a; color:#a1a1aa; padding:6px 10px"></div>
+            <div class="mirror-hud mono" id="liveMirrorStepHud">选择左侧用例点击「▶ 运行」，实时观看设备执行过程</div>
+          </div>
+
+          <!-- 可折叠源码编辑区（默认隐藏，点「📝 源码」或「⊞ 分屏」展开） -->
+          <div class="center-code-panel" id="centerCodePanel">
+            <div class="chips" id="chips"></div>
+            <div class="editor-wrap">
+              <div class="gutter" id="gutter"></div>
+              <div class="code-stage">
+                <pre class="code-highlight" id="codeHighlight" aria-hidden="true"></pre>
+                <textarea id="code" spellcheck="false" placeholder="open com.example.app&#10;# 支持 # 注释（⌘/ 切换注释）&#10;wait 'label=&quot;首页&quot;' 20000&#10;press 'label=&quot;我的&quot;'&#10;close"></textarea>
+              </div>
+            </div>
+            <div class="editor-status" id="editorStatus"></div>
+          </div>
+        </div>
+      </section>
+      <div class="pane-resizer" id="resizerRight" title="左右拖动调整右栏宽度（双击恢复默认）"></div>
+
+      <!-- 右栏：运行结果与胶片 / 运行记录 -->
+      <aside class="pane pane-right">
+        <div class="sub-tabs" id="rightTabs">
+          <button class="sub-tab active" data-rtab="result">运行结果</button>
+          <button class="sub-tab" data-rtab="history">运行记录</button>
+        </div>
+
+        <!-- 子面板 1：运行结果（视频 + 关键步骤截图胶片 + 实时日志） -->
+        <div class="rtab-panel active" id="rtab-result">
+          <div id="runDetailEmpty" class="empty-state">
+            <div class="empty-icon">▶</div>
+            <div>点击「运行当前」或从「运行记录」选择一次运行</div>
+            <div class="small muted">支持关键步骤截图胶片、录屏回放与实时日志流</div>
+          </div>
+          <div id="runDetailBox" class="hidden stack"></div>
+        </div>
+
+        <!-- 子面板 2：运行记录 -->
+        <div class="rtab-panel" id="rtab-history">
+          <div class="history-toolbar">
+            <select id="runFilterStatus" style="width:96px">
+              <option value="">全部状态</option>
+              <option value="passed">通过</option>
+              <option value="failed">失败</option>
+              <option value="running">运行中</option>
+              <option value="canceled">已取消</option>
+            </select>
+            <button class="ghost mini" id="selectAllRunsBtn">全选</button>
+            <button class="danger mini" id="deleteSelectedRunsBtn" disabled>删选中(0)</button>
+            <button class="danger mini" id="clearAllRunsBtn">清空全部</button>
+            <button class="ghost mini" id="refreshRunsBtn" title="刷新">↻</button>
+          </div>
+          <div class="run-list" id="runList"></div>
+        </div>
+      </aside>
+    </div>
+  </main>
+
+  <!-- ══ 视图 2：自动运行（定时巡检 & 监听自动跑） ════════════════════ -->
+  <main class="view" id="view-automation">
+    <div class="page-wrap two-col">
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>定时自动跑（Schedules）</h2>
+            <div class="small muted">按固定间隔或每天定时自动跑指定用例/目录，并保留关键截图与录屏</div>
+          </div>
+        </div>
+        <div class="card-body stack">
+          <form id="scheduleForm" class="form-grid">
+            <label>名称<input type="text" id="schedName" placeholder="如：每日冒烟巡检" /></label>
+            <label>触发类型
+              <select id="schedType">
+                <option value="interval">每隔 N 分钟</option>
+                <option value="daily">每天固定时间</option>
+              </select>
+            </label>
+            <label id="schedEveryWrap">间隔（分钟）<input type="number" id="schedEvery" value="60" min="1" /></label>
+            <label id="schedTimeWrap" class="hidden">时间（HH:MM）<input type="text" id="schedTime" value="09:00" placeholder="09:00" /></label>
+            <label class="span-2">用例或目录（逗号分隔，如 smoke 或 smoke/home.ad）
+              <input type="text" id="schedFlows" placeholder="smoke" />
+            </label>
+            <label>截图策略
+              <select id="schedShot">
+                <option value="key">关键步骤</option>
+                <option value="all">每步都截</option>
+                <option value="failure">仅失败</option>
+              </select>
+            </label>
+            <label class="row" style="align-self:end; padding-bottom:6px">
+              <input type="checkbox" id="schedVideo" checked /> <span>录视频</span>
+              <input type="checkbox" id="schedKeepVideo" style="margin-left:10px" /> <span>通过也保留</span>
+            </label>
+            <div class="span-2"><button type="submit">＋ 添加定时任务</button></div>
+          </form>
+          <div id="scheduleList" class="stack"></div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>监听自动跑（Watch Mode）</h2>
+            <div class="small muted">保存脚本或重新编出本地 .app / .apk 包时，自动触发自测</div>
+          </div>
+        </div>
+        <div class="card-body stack">
+          <form id="watchForm" class="form-grid">
+            <label>监听类型
+              <select id="watchKind">
+                <option value="flows">脚本保存自动跑（flows/）</option>
+                <option value="build">本地构建包变更（.app / .apk）</option>
+              </select>
+            </label>
+            <label>名称<input type="text" id="watchName" placeholder="如：编完包自动冒烟" /></label>
+            <label class="span-2 hidden" id="watchPathWrap">构建包路径（绝对路径）
+              <input type="text" id="watchTargetPath" placeholder="/path/to/Build/Products/Debug-iphonesimulator/App.app" />
+            </label>
+            <label class="span-2 hidden" id="watchFlowsWrap">变更后自动跑的用例（逗号分隔）
+              <input type="text" id="watchFlows" placeholder="smoke" />
+            </label>
+            <label class="row span-2">
+              <input type="checkbox" id="watchAutoInstall" class="hidden" /> <span id="watchAutoInstallLbl" class="hidden">变更后先自动安装（agent-device install）</span>
+              <input type="checkbox" id="watchVideo" style="margin-left:8px" /> <span>录视频</span>
+            </label>
+            <div class="span-2"><button type="submit">＋ 添加监听规则</button></div>
+          </form>
+          <div id="watchList" class="stack"></div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>环境与账号预设（Profiles）</h2>
+            <div class="small muted">脚本里用 <code>${KEY}</code> 引用；含 password/token/secret 的字段日志自动打码</div>
+          </div>
+        </div>
+        <div class="card-body stack">
+          <form id="profileForm" class="form-grid">
+            <label class="span-2">预设名称<input type="text" id="profName" placeholder="如：测试服-账号A" /></label>
+            <label class="span-2">变量（每行一条 KEY=VALUE）
+              <textarea id="profVars" rows="3" placeholder="ACCOUNT=qa01&#10;PASSWORD=secret123"></textarea>
+            </label>
+            <div class="span-2"><button type="submit">＋ 添加环境预设</button></div>
+          </form>
+          <div id="profileList" class="stack"></div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>告警通知（飞书 / 钉钉 / 企微 / Slack / Webhook）</h2>
+            <div class="small muted">运行结束后自动推送结果，推荐「状态翻转时通知」防刷屏</div>
+          </div>
+        </div>
+        <div class="card-body stack">
+          <form id="notifyForm" class="form-grid">
+            <label>名称<input type="text" id="ntfName" placeholder="如：研发飞书群" /></label>
+            <label>渠道类型
+              <select id="ntfKind">
+                <option value="feishu">飞书机器人</option>
+                <option value="dingtalk">钉钉机器人</option>
+                <option value="wecom">企业微信</option>
+                <option value="slack">Slack</option>
+                <option value="webhook">通用 Webhook</option>
+              </select>
+            </label>
+            <label class="span-2">Webhook URL<input type="text" id="ntfUrl" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." /></label>
+            <label class="span-2">通知策略
+              <select id="ntfPolicy">
+                <option value="on_failure">仅失败时通知</option>
+                <option value="on_flip">状态翻转时通知（通过↔失败）</option>
+                <option value="always">每次结束都通知</option>
+              </select>
+            </label>
+            <div class="span-2"><button type="submit">＋ 添加通知通道</button></div>
+          </form>
+          <div id="notifyList" class="stack"></div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <!-- ══ 视图 3：视觉对比（Before / After Diff） ═════════════════════ -->
+  <main class="view" id="view-diff">
+    <div class="page-wrap stack">
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <div class="row gap-xs">
+              <h2>Before / After 截图视觉对比</h2>
+              <span class="badge tag" id="diffProjectBadge">📁 全部项目</span>
+            </div>
+            <div class="small muted">选择当前项目的两次运行，按步骤滑块对比或像素差异高亮，快速发现 UI 回归</div>
+          </div>
+          <div class="row">
+            <select id="diffRunA" style="width:220px"></select>
+            <span class="muted">vs</span>
+            <select id="diffRunB" style="width:220px"></select>
+            <div class="seg" id="diffModeSeg">
+              <button class="seg-btn active" data-dmode="slider">滑块对比</button>
+              <button class="seg-btn" data-dmode="pixel">像素差异</button>
+            </div>
+            <label class="opt check" title="跳过顶部 6% 状态栏（时间/电量/信号）避免误报"><input type="checkbox" id="diffMaskTop" checked /> <span>忽略顶栏</span></label>
+            <label class="opt check" title="跳过底部 4% 系统指示条避免误报"><input type="checkbox" id="diffMaskBottom" checked /> <span>忽略底栏</span></label>
+          </div>
+        </div>
+        <div class="card-body">
+          <div id="diffStage" class="diff-stage">
+            <div class="empty-state">请选择两次带有截图的运行进行对比</div>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <!-- ══ 视图 4：统计看板（Stats & Flaky） ═══════════════════════════ -->
+  <main class="view" id="view-stats">
+    <div class="page-wrap stack">
+      <div class="row between">
+        <div class="row gap-xs">
+          <strong style="font-size:15px">统计看板</strong>
+          <span class="badge tag" id="statsProjectBadge">📁 全部项目</span>
+        </div>
+      </div>
+      <div class="kpi-grid" id="statsKpis"></div>
+      <section class="card">
+        <div class="card-head"><h2>近期运行趋势</h2></div>
+        <div class="card-body" id="statsTrend"></div>
+      </section>
+      <section class="card">
+        <div class="card-head"><h2>用例稳定性与 Flaky 检测</h2></div>
+        <div class="card-body" id="statsFlows"></div>
+      </section>
+    </div>
+  </main>
+
+  <!-- ══ 视图 5：设置页（含 MCP 接入） ══════════════════════════════ -->
+  <main class="view" id="view-settings">
+    <div class="page-wrap stack" style="margin-bottom:14px">
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>⚡ 本机 AI Agent CLI 与默认模型</h2>
+            <div class="small muted">探索、写脚本、找茬与排障统一调度本机 Agent CLI（自动挂载 device-qa MCP、项目源码与进化记忆）</div>
+          </div>
+          <button class="ghost mini" id="settingsOpenAgentCliBtn">打开 Agent 控制台</button>
+        </div>
+        <div class="card-body stack">
+          <div class="form-grid">
+            <label>默认 Agent CLI 引擎
+              <select id="settingsAgentProvider">
+                <option value="claude">Claude Code</option>
+                <option value="codex">Codex CLI</option>
+                <option value="qodercli">Qoder CLI</option>
+                <option value="gemini">Gemini CLI</option>
+              </select>
+            </label>
+            <label>默认模型（按引擎自动切换可选列表）
+              <select id="settingsAgentModel"></select>
+            </label>
+            <div class="span-2 row" style="justify-content:flex-end">
+              <button id="saveSettingsAgentBtn">💾 保存默认 Agent 与模型</button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <div class="page-wrap two-col">
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>外部编辑器设置</h2>
+            <div class="small muted">设置点击「↗ 外部打开」时默认唤起哪个编辑器打开 .ad 用例或 flows/ 目录</div>
+          </div>
+        </div>
+        <div class="card-body stack">
+          <div class="form-grid">
+            <label class="span-2">默认编辑器
+              <select id="settingsEditorSelect">
+                <option value="cursor">Cursor</option>
+                <option value="vscode">VS Code (Visual Studio Code)</option>
+                <option value="antigravity">Antigravity</option>
+                <option value="zed">Zed</option>
+                <option value="trae">Trae</option>
+                <option value="sublime">Sublime Text</option>
+                <option value="finder">Finder（在访达中显示）</option>
+                <option value="system">系统默认应用</option>
+                <option value="custom">自定义应用名称…</option>
+              </select>
+            </label>
+            <label class="span-2 hidden" id="settingsCustomEditorWrap">自定义 macOS 应用名称（如 WebStorm / Android Studio / Windsurf）
+              <input type="text" id="settingsCustomEditor" placeholder="例如：Windsurf" />
+            </label>
+            <div class="span-2 row between">
+              <button class="ghost" id="testOpenFlowsDirBtn">↗ 测试打开 flows/ 目录</button>
+              <button id="saveEditorSettingsBtn">保存编辑器设置</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>运行默认偏好</h2>
+            <div class="small muted">新打开工作台时的默认截图、录屏、AI 自愈与失败继续选项（自动保存在本机浏览器）</div>
+          </div>
+        </div>
+        <div class="card-body stack">
+          <div class="form-grid">
+            <label>默认截图策略
+              <select id="prefScreenshots">
+                <option value="key">关键步骤</option>
+                <option value="all">每步都截</option>
+                <option value="failure">仅失败与结束</option>
+                <option value="none">关闭</option>
+              </select>
+            </label>
+            <label>默认执行引擎
+              <select id="prefEngine">
+                <option value="steps">steps（步骤截图+录屏+AI自愈）</option>
+                <option value="auto">auto</option>
+                <option value="test">test（官方套件）</option>
+              </select>
+            </label>
+            <label class="row span-2"><input type="checkbox" id="prefRecordVideo" checked /> <span>默认开启录屏</span></label>
+            <label class="row span-2"><input type="checkbox" id="prefAiHeal" checked /> <span>默认开启 🤖 AI 自愈</span></label>
+            <label class="row span-2"><input type="checkbox" id="prefContinueOnError" checked /> <span>默认开启「失败继续」（非阻断告警不中断流程）</span></label>
+            <label class="row span-2"><input type="checkbox" id="prefQiFx" checked /> <span>✨ 开启脚本「传功」黄金飞入日志特效</span></label>
+            <label class="span-2">界面主题
+              <select id="prefTheme">
+                <option value="system">跟随系统</option>
+                <option value="light">浅色模式</option>
+                <option value="dark">深色模式</option>
+              </select>
+            </label>
+            <div class="span-2 row" style="justify-content:flex-end">
+              <button id="saveRunPrefsBtn">保存运行偏好</button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <div class="page-wrap stack" style="margin-top:14px">
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>MCP Server 接入（Streamable HTTP &amp; Stdio 双模式）</h2>
+            <div class="small muted">挂到 Claude Code / Cursor / Windsurf / Antigravity / Codex 后，AI 可直接看屏、点弹窗、跑回归并维护 .ad 脚本</div>
+          </div>
+          <div class="row gap-xs">
+            <span class="badge passed" id="mcpHttpBadge">HTTP 就绪</span>
+            <button class="mini" id="testMcpBtn">测试 HTTP 连通性</button>
+          </div>
+        </div>
+        <div class="card-body two-col">
+          <div class="stack">
+            <div class="row between">
+              <strong>方式一：HTTP 接入（推荐 · 与网页实时同步）</strong>
+              <button class="ghost mini" id="copyMcpHttpBtn">一键复制 JSON</button>
+            </div>
+            <div class="small muted">端点：<code id="mcpHttpUrlText">http://127.0.0.1:4599/mcp</code></div>
+            <pre class="log-box" id="mcpHttpSnippet" style="max-height:170px"></pre>
+            <div class="row between" style="margin-top:4px">
+              <span class="small muted">Claude Code 一行命令：</span>
+              <button class="ghost mini" id="copyClaudeCmdBtn">复制命令</button>
+            </div>
+            <pre class="log-box" id="mcpClaudeCmd" style="max-height:70px"></pre>
+          </div>
+
+          <div class="stack">
+            <div class="row between">
+              <strong>方式二：Stdio 接入（无需常驻网页）</strong>
+              <button class="ghost mini" id="copyMcpStdioBtn">一键复制 JSON</button>
+            </div>
+            <div class="small muted">脚本：<code id="mcpStdioPathText"></code></div>
+            <pre class="log-box" id="mcpStdioSnippet" style="max-height:170px"></pre>
+            <div class="row between" style="margin-top:4px">
+              <span class="small muted">配套测试 SOP（SKILL.md）：</span>
+              <button class="ghost mini" id="copySkillBtn">复制 SKILL.md 内容</button>
+            </div>
+            <div class="mono small muted" id="mcpSkillPathText"></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head"><h2>已暴露的 MCP 工具清单（7 个）</h2></div>
+        <div class="card-body" id="mcpToolsList"></div>
+      </section>
+    </div>
+  </main>
+</div>
+
+<!-- 截图灯箱 -->
+<div class="lightbox hidden" id="lightbox">
+  <div class="lightbox-backdrop" id="lightboxBg"></div>
+  <div class="lightbox-dialog">
+    <div class="lightbox-head">
+      <span id="lightboxCaption" class="mono small"></span>
+      <div class="row">
+        <button class="ghost mini" id="lbPrev">← 上一张</button>
+        <button class="ghost mini" id="lbNext">下一张 →</button>
+        <button class="ghost mini" id="lbClose">关闭 (Esc)</button>
+      </div>
+    </div>
+    <div class="lightbox-body">
+      <img id="lightboxImg" alt="screenshot" />
+    </div>
+  </div>
+</div>
+
+<div class="toast hidden" id="toast"></div>
+
+<!-- AI 一键复盘修脚本预览弹窗 -->
+<div class="lightbox hidden" id="repairModal">
+  <div class="lightbox-backdrop" id="repairModalBg"></div>
+  <div class="lightbox-dialog" style="width:min(860px, 92vw)">
+    <div class="lightbox-head">
+      <strong id="repairModalTitle">🤖 AI 复盘修复脚本预览</strong>
+      <div class="row gap-xs">
+        <button class="mini" id="applyRepairBtn">应用到脚本</button>
+        <button class="ghost mini" id="closeRepairBtn">取消</button>
+      </div>
+    </div>
+    <div style="padding:14px 16px; overflow:auto; max-height:78vh; display:flex; flex-direction:column; gap:10px; background:var(--card)">
+      <div id="repairSummary"></div>
+      <ul id="repairChanges" class="small" style="margin:0; padding-left:18px; color:var(--muted)"></ul>
+      <div id="repairValidation"></div>
+      <pre class="log-box" id="repairDiffBox" style="max-height:420px; background:#0b1220; color:#e2e8f0; padding:10px 12px; border-radius:8px"></pre>
+    </div>
+  </div>
+</div>
+
+<!-- 🧭 AI 闭环探索工作台弹窗（实时画面 + 思考轨迹 + 一键固化脚本） -->
+<div class="lightbox hidden" id="exploreModal">
+  <div class="lightbox-backdrop" id="exploreModalBg"></div>
+  <div class="lightbox-dialog" style="width:min(1040px, 95vw); max-height:92vh; display:flex; flex-direction:column">
+    <div class="lightbox-head">
+      <div class="row gap-xs">
+        <strong>闭环探索与脚本固化</strong>
+        <span class="small muted" id="exploreStatusBadge">实时看屏、逐步决策并自动生成跨设备 .ad 脚本</span>
+      </div>
+      <div class="row gap-xs">
+        <button class="mini" id="exploreStartBtn">开始探索</button>
+        <button class="mini hidden" id="exploreResumeBtn" title="保留当前真机画面与历史轨迹，无缝继续往下探索">继续探索</button>
+        <button class="danger mini hidden" id="exploreStopBtn">停止探索</button>
+        <button class="ghost mini" id="exploreCloseBtn">关闭</button>
+      </div>
+    </div>
+    <div style="padding:12px 14px; overflow:auto; display:flex; flex-direction:column; gap:12px">
+      <!-- 顶部参数区 -->
+      <div style="display:grid; grid-template-columns:1fr 180px 140px 140px 110px; gap:8px; align-items:end">
+        <label style="display:flex; flex-direction:column; gap:4px; font-size:12px">
+          <span>测试目标（越具体越稳，例如：关掉开屏弹窗，切到数学页面并打开第一个练习）</span>
+          <input type="text" id="exploreGoalInput" placeholder="输入想让 AI 在真机上走通或找茬的目标…" />
+        </label>
+        <label style="display:flex; flex-direction:column; gap:4px; font-size:12px">
+          <span>App Bundle ID（留空=当前屏）</span>
+          <input type="text" id="exploreAppIdInput" list="exploreAppHints" placeholder="留空 = 当前页面" />
+          <datalist id="exploreAppHints"></datalist>
+        </label>
+        <label style="display:flex; flex-direction:column; gap:4px; font-size:12px">
+          <span>探索模式</span>
+          <select id="exploreModeSelect">
+            <option value="script" selected>📜 固化脚本</option>
+            <option value="bughunt">🕵️ 盲测找茬</option>
+          </select>
+        </label>
+        <label style="display:flex; flex-direction:column; gap:4px; font-size:12px">
+          <span>用户画像</span>
+          <select id="explorePersonaSelect">
+            <option value="standard" selected>标准新用户</option>
+            <option value="impatient">极速跳过党</option>
+            <option value="senior">大字号长辈</option>
+            <option value="layout_critic">UI/布局挑刺</option>
+          </select>
+        </label>
+        <label style="display:flex; flex-direction:column; gap:4px; font-size:12px">
+          <span>步数上限</span>
+          <select id="exploreMaxSteps">
+            <option value="0" selected>不限（推荐）</option>
+            <option value="15">15 步</option>
+            <option value="30">30 步</option>
+            <option value="50">50 步</option>
+          </select>
+        </label>
+      </div>
+      <!-- 续跑补充指引条（暂停/卡住/达上限时显示） -->
+      <div id="exploreResumeBar" class="row hidden" style="gap:8px; align-items:center; padding:8px 10px; border-radius:8px; border:1px solid rgba(59,130,246,.35); background:rgba(59,130,246,.08)">
+        <span class="small" style="white-space:nowrap; font-weight:600">🧭 继续探索</span>
+        <input type="text" id="exploreGuidanceInput" style="flex:1; font-size:12px" placeholder="可选：给 AI 补充一句提示（例如：我已经手动输完验证码了 / 请点右下角蓝色按钮），直接回车即可续跑…" />
+        <button class="mini" id="exploreResumeBarBtn">▶ 接着往下跑</button>
+      </div>
+      <div class="row between small" style="flex-wrap:wrap; gap:8px">
+        <div class="row gap-xs" id="explorePresets" style="flex-wrap:wrap">
+          <span class="muted">快捷示例：</span>
+          <button class="ghost mini" data-preset="检查当前页面是否有干扰弹窗，如有则关闭并确认进入主界面">清理弹窗进首页</button>
+          <button class="ghost mini" data-preset="进入学习页面，依次切换两个不同科目确认页面正常加载">切换科目冒烟</button>
+          <button class="ghost mini" data-preset="打开设置或个人中心，检查隐私政策/用户协议页面能正常打开并返回">检查协议页</button>
+        </div>
+        <label class="opt check"><input type="checkbox" id="exploreIncludeAssert" checked /> <span>完成后自动追加 ai-assert 验收</span></label>
+      </div>
+
+      <!-- 中间双栏实时直播区 -->
+      <div style="display:grid; grid-template-columns:280px 1fr; gap:12px; min-height:260px">
+        <div style="border:1px solid var(--border); border-radius:10px; background:#0b1220; display:flex; flex-direction:column; overflow:hidden">
+          <div class="row between small" style="padding:6px 10px; border-bottom:1px solid #1e293b; color:#94a3b8">
+            <span>📱 实时画面</span>
+            <span id="exploreScreenMeta" class="mono">等待启动</span>
+          </div>
+          <div style="flex:1; display:grid; place-items:center; padding:8px; min-height:220px">
+            <img id="exploreLiveImg" class="hidden" style="max-width:100%; max-height:320px; object-fit:contain; border-radius:6px" alt="live" />
+            <div id="exploreLiveEmpty" class="small muted" style="text-align:center">点击「▶ 开始探索」后<br/>每一步实时刷新设备画面</div>
+          </div>
+        </div>
+        <div style="border:1px solid var(--border); border-radius:10px; display:flex; flex-direction:column; overflow:hidden; background:var(--panel-2)">
+          <div class="row between small" style="padding:6px 10px; border-bottom:1px solid var(--border)">
+            <strong>🧠 AI 思考与实操轨迹</strong>
+            <span id="exploreLiveStatus" class="muted">尚未开始</span>
+          </div>
+          <div id="exploreTimeline" style="flex:1; overflow:auto; max-height:320px; padding:8px 10px; display:flex; flex-direction:column; gap:6px">
+            <div class="small muted">探索开始后，这里会像直播一样逐条展示 AI 的观察、思考与真机动作。</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 实时缺陷发现面板（盲测找茬 / 闪退哨兵 / 无障碍审计） -->
+      <div id="exploreFindingsWrap" class="stack hidden" style="border:1px solid rgba(239,68,68,.35); border-radius:10px; padding:10px 12px; gap:8px; background:rgba(239,68,68,.05)">
+        <div class="row between" style="flex-wrap:wrap; gap:8px">
+          <strong class="small" id="exploreFindingsTitle">🐛 发现的缺陷与隐患 (0)</strong>
+          <button class="ghost mini" id="exploreCopyFindingsBtn">📋 复制 Issue 报告</button>
+        </div>
+        <div id="exploreFindingsList" style="display:flex; flex-direction:column; gap:6px; max-height:180px; overflow:auto"></div>
+      </div>
+
+      <!-- 底部固化脚本预览与保存 -->
+      <div style="border:1px solid var(--border); border-radius:10px; padding:10px 12px; display:flex; flex-direction:column; gap:8px; background:var(--panel-2)">
+        <div class="row between" style="flex-wrap:wrap; gap:8px">
+          <strong class="small">📜 实时固化的确定性 .ad 脚本（可直接编辑微调）</strong>
+          <div class="row gap-xs">
+            <input type="text" id="exploreSavePath" placeholder="explore/my-flow.ad" style="width:220px; font-size:12px" />
+            <button class="ghost mini" id="exploreCopyBtn" disabled>📋 复制</button>
+            <button class="mini" id="exploreSaveBtn" disabled>💾 保存并打开</button>
+          </div>
+        </div>
+        <textarea id="exploreScriptBox" rows="6" class="mono" style="width:100%; font-size:12px; padding:8px; border-radius:8px; border:1px solid var(--border); background:#0b1220; color:#e2e8f0; resize:vertical" placeholder="探索走通的每一步确定性指令会实时沉淀到这里…"></textarea>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ⚡ 本机 AI Agent CLI 调度工作台（Claude Code / Codex / Gemini · 原生支持 Skills & MCP） -->
+<div class="lightbox hidden" id="agentCliModal">
+  <div class="lightbox-backdrop" id="agentCliModalBg"></div>
+  <div class="lightbox-dialog" style="width:min(1020px, 95vw); max-height:92vh; display:flex; flex-direction:column">
+    <div class="lightbox-head">
+      <div class="row gap-xs">
+        <strong>本机 Agent CLI 调度</strong>
+        <span class="small muted" id="agentCliStatusBadge">自动挂载 device-qa MCP 与应用知识库，原生复用本机 Skills</span>
+      </div>
+      <div class="row gap-xs">
+        <button class="mini" id="agentCliStartBtn">派发任务</button>
+        <button class="danger mini hidden" id="agentCliStopBtn">停止</button>
+        <button class="ghost mini" id="agentCliCloseBtn">关闭</button>
+      </div>
+    </div>
+    <div style="padding:12px 14px; overflow:auto; display:flex; flex-direction:column; gap:10px">
+      <div class="row between small" style="flex-wrap:wrap; gap:6px; padding:6px 10px; border:1px solid var(--border); border-radius:8px; background:var(--panel-2)">
+        <div class="row gap-xs">
+          <span id="agentCliActiveGlobalLabel" style="font-weight:600">⚡ 当前全局 Agent：加载中…</span>
+          <button type="button" class="link-btn small" id="agentCliGotoSettingsBtn">⚙ 去设置切换</button>
+        </div>
+        <span class="small muted" id="agentCliProjHint"></span>
+      </div>
+      <div style="display:grid; grid-template-columns:200px 1fr 1fr; gap:8px; align-items:end">
+        <label style="display:flex; flex-direction:column; gap:4px; font-size:12px">
+          <span>任务模式</span>
+          <select id="agentCliModeSelect">
+            <option value="explore">📜 探索并写跨设备脚本</option>
+            <option value="bughunt">🕵️ 盲测找茬出报告</option>
+            <option value="heal">🩺 复盘修复脚本</option>
+            <option value="free">🧠 自由指令 (Skills+MCP)</option>
+          </select>
+        </label>
+        <label style="display:flex; flex-direction:column; gap:4px; font-size:12px">
+          <span>App Bundle ID（自动注入项目记忆）</span>
+          <input type="text" id="agentCliAppId" list="exploreAppHints" placeholder="如 com.example.app（留空也可）" />
+        </label>
+        <label style="display:flex; flex-direction:column; gap:4px; font-size:12px">
+          <span>源码参考目录（自动带入项目路径）</span>
+          <input type="text" id="agentCliCwd" placeholder="留空 = 当前项目源码目录" />
+        </label>
+      </div>
+      <label style="display:flex; flex-direction:column; gap:4px; font-size:12px">
+        <span>任务指令（可直接引用本机 Skills / 业务上下文，⌘+Enter 派发）</span>
+        <textarea id="agentCliGoal" rows="3" placeholder="例如：帮我在当前模拟器上跑通登录与首页切换，遇到广告弹窗自动清理，写一份跨设备通用的 .ad 回归脚本并实际跑一遍验证通过。"></textarea>
+      </label>
+      <div style="border:1px solid var(--border); border-radius:10px; overflow:hidden; background:#0b1220; display:flex; flex-direction:column">
+        <div class="row between small" style="padding:6px 10px; border-bottom:1px solid #1e293b; color:#94a3b8">
+          <span>🖥 Agent CLI 实时输出流（自动挂载 device-qa MCP）</span>
+          <button class="ghost mini" id="agentCliClearLogBtn">清空日志</button>
+        </div>
+        <pre id="agentCliLog" class="mono" style="margin:0; padding:10px 12px; min-height:240px; max-height:380px; overflow:auto; color:#e2e8f0; white-space:pre-wrap; word-break:break-word; font-size:12px">选择本机已安装的 Claude Code / Codex / Gemini CLI，输入目标即可开始调度…</pre>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 📁 项目列表弹窗 -->
+<div class="lightbox hidden" id="projectsListModal">
+  <div class="lightbox-backdrop" id="projectsListModalBg"></div>
+  <div class="lightbox-dialog" style="width:min(940px, 94vw); max-height:86vh">
+    <div class="lightbox-head">
+      <strong>📁 项目列表</strong>
+      <div class="row gap-xs">
+        <button class="mini" id="projPageNewBtn">＋ 新建项目</button>
+        <button class="ghost mini" id="projectsListModalCloseBtn">关闭</button>
+      </div>
+    </div>
+    <div style="padding:14px 16px; overflow:auto; display:grid; grid-template-columns:1fr 340px; gap:14px; align-items:start">
+      <div class="stack" style="gap:8px">
+        <div id="projAllOptionCard" class="item-card" style="padding:9px 12px; cursor:pointer">
+          <div class="row between">
+            <strong>📁 全部项目</strong>
+            <span class="small muted">跨项目聚合总览</span>
+          </div>
+        </div>
+        <div id="projList" class="stack"></div>
+      </div>
+
+      <section class="card" style="margin:0">
+        <div class="card-head">
+          <div>
+            <h2 id="projMemPanelTitle" style="font-size:13px">经验与记忆</h2>
+            <div class="small muted">弹窗处理、坑点与 AI 自动学到的经验</div>
+          </div>
+          <button type="button" class="ghost mini hidden" id="projCompactMemBtn" title="去重合并相似记忆并按命中频率排序">🧹 提纯</button>
+        </div>
+        <div class="card-body stack">
+          <div id="projMemoriesList" class="stack" style="max-height:360px; overflow:auto"></div>
+          <div id="projMemoryAddRow" class="row gap-xs hidden">
+            <input type="text" id="projMemoryInput" placeholder="手动补充一条经验记忆…" />
+            <button type="button" class="mini" id="projAddMemoryBtn">记录</button>
+          </div>
+        </div>
+      </section>
+    </div>
+  </div>
+</div>
+
+<!-- 📁 新建 / 修改项目弹窗 -->
+<div class="lightbox hidden" id="projectModal" style="z-index:1060">
+  <div class="lightbox-backdrop" id="projectModalBg"></div>
+  <div class="lightbox-dialog" style="width:min(700px, 95vw); max-height:92vh; display:flex; flex-direction:column">
+    <div class="lightbox-head">
+      <strong id="projFormTitle">＋ 新建项目</strong>
+      <button class="ghost mini" id="projectModalCloseBtn">关闭</button>
+    </div>
+    <div style="padding:14px 16px; overflow:auto">
+      <form id="projForm" class="form-grid">
+        <label>项目名称<input type="text" id="projName" placeholder="如：示例应用 iOS" required /></label>
+        <label>脚本子目录（flows/ 下）<input type="text" id="projFlowDir" placeholder="如：demo-app（留空默认同项目名）" /></label>
+        <label class="span-2">Bundle ID 列表（逗号分隔，支持 * 通配）<input type="text" id="projAppIds" placeholder="com.example.app, com.example.app.dev" /></label>
+        <label>本地代码仓库路径（供 Agent 读取源码参考）<input type="text" id="projRepoPath" placeholder="/path/to/your-app-repo" /></label>
+        <label>Git 仓库地址（可选）<input type="text" id="projGitUrl" placeholder="git@github.com:org/app.git" /></label>
+        <label>页面与导航结构<textarea id="projNavigation" rows="2" placeholder="底部 Tab：首页 / 发现 / 我的；登录入口在「我的」"></textarea></label>
+        <label>已知弹窗与关闭方式<textarea id="projPopups" rows="2" placeholder="更新弹窗点「稍后再说」；活动弹窗点左上角叉"></textarea></label>
+        <label class="span-2">0-token 弹窗自动关闭白名单（逗号分隔，自愈发现新弹窗会自动沉淀到这里）<input type="text" id="projPopupRules" placeholder="稍后再说, 我知道了, 跳过, 下次再说" /></label>
+        <label>状态隔离：游客态前置脚本（# @state: guest）<input type="text" id="projStateGuest" placeholder="如：demo-app/前置-切游客态.ad" /></label>
+        <label>状态隔离：登录态前置脚本（# @state: logged_in）<input type="text" id="projStateLoggedIn" placeholder="如：demo-app/前置-切登录态.ad" /></label>
+        <label>现场恢复 SOP<textarea id="projRecovery" rows="2" placeholder="登录用例发现已登录 → 先退出登录再进登录页"></textarea></label>
+        <label>已知坑点与规范<textarea id="projQuirks" rows="2" placeholder="例如：跨平台输入框加 --delay-ms 80；测试账号规范等"></textarea></label>
+        <div class="span-2 row" style="justify-content:flex-end; gap:8px; margin-top:4px">
+          <button type="button" class="ghost" id="projCancelEditBtn">取消</button>
+          <button type="submit" id="projSubmitBtn">＋ 创建项目</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
+<script type="module" src="/app.js"></script>
+</body>
+</html>

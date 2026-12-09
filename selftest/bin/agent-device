@@ -1,0 +1,155 @@
+#!/usr/bin/env node
+/**
+ * 自测用的伪 agent-device。只实现本服务用到的 devices / test 两个子命令，
+ * 用来在没有真实设备/darwin 沙箱限制的环境里验证服务链路。
+ * 行为约定：
+ *   - 流程文件名含 slow → 4 秒后才结束，用来测取消
+ *   - 流程文件名含 fail → 退出码 1，并写 <failure>
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+
+const args = process.argv.slice(2);
+const command = args[0];
+
+function flag(name) {
+  const i = args.indexOf(name);
+  return i === -1 ? null : args[i + 1];
+}
+
+const PNG_1PX = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+  'base64',
+);
+
+function out(obj) {
+  process.stdout.write(JSON.stringify(obj) + '\n');
+}
+
+if (command === 'devices') {
+  out({
+    success: true,
+    data: {
+      devices: [
+        { platform: 'ios', appleOs: 'ios', id: 'FAKE-SIM-UDID', name: 'fake-sim', kind: 'simulator', model: 'iPhone Fake', osVersion: '1.0', booted: true, target: 'mobile' },
+        { platform: 'ios', appleOs: 'ios', id: 'FAKE-REAL-UDID', name: 'fake-real', kind: 'device', model: 'iPhone Real', osVersion: '1.0', booted: true, target: 'mobile' },
+        { platform: 'android', id: 'emulator-5554', name: 'fake-android', kind: 'emulator', model: 'Pixel Fake', osVersion: '14', booted: false, target: 'mobile' },
+      ],
+    },
+  });
+  process.exit(0);
+}
+
+if (command === 'test') {
+  const reporter = flag('--reporter') || '';
+  const artifactsDir = flag('--artifacts-dir');
+  const junitPath = reporter.startsWith('junit:') ? reporter.slice('junit:'.length) : null;
+  const flows = args.slice(1).filter((a) => a.endsWith('.ad') || a.endsWith('.yaml'));
+  const slow = flows.some((f) => f.includes('slow'));
+  const failing = flows.some((f) => f.includes('fail'));
+
+  process.stdout.write(`[fake] 收到 ${flows.length} 条流程: ${flows.map((f) => path.basename(f)).join(', ')}\n`);
+
+  const runWork = () => {
+    if (artifactsDir) {
+      const attempt = path.join(artifactsDir, 'attempt-1');
+      fs.mkdirSync(attempt, { recursive: true });
+      fs.writeFileSync(path.join(attempt, 'step-1.png'), PNG_1PX);
+      fs.writeFileSync(path.join(attempt, 'steps.json'), JSON.stringify({ flows }, null, 2));
+    }
+
+    if (junitPath) {
+      fs.mkdirSync(path.dirname(junitPath), { recursive: true });
+      const cases = flows
+        .map((f) => {
+          const name = path.basename(f);
+          const isFail = name.includes('fail');
+          const body = isFail
+            ? `      <failure message="找不到元素 label=&quot;Settings&quot;">断言失败：${name}</failure>\n`
+            : '';
+          return `    <testcase name="${name}" classname="replay" time="0.42">\n${body}    </testcase>\n`;
+        })
+        .join('');
+      const xml =
+        '<?xml version="1.0" encoding="UTF-8"?>\n' +
+        `<testsuite name="device-qa" tests="${flows.length}" failures="${failing ? 1 : 0}" errors="0" skipped="0" time="${(flows.length * 0.42).toFixed(2)}">\n` +
+        cases +
+        '</testsuite>\n';
+      fs.writeFileSync(junitPath, xml);
+    }
+
+    out({
+      success: !failing,
+      data: {
+        tests: flows.map((f) => ({
+          name: path.basename(f),
+          status: f.includes('fail') ? 'failed' : 'passed',
+          durationMs: 420,
+        })),
+      },
+      ...(failing
+        ? { error: { code: 'COMMAND_FAILED', message: '流程以非零退出码结束', hint: null } }
+        : {}),
+    });
+    process.exit(failing ? 1 : 0);
+  };
+
+  if (slow) {
+    setTimeout(runWork, 4000);
+  } else {
+    runWork();
+  }
+} else if (command === 'record') {
+  const sub = args[1];
+  if (sub === 'start') {
+    const outFile = args[2];
+    if (outFile && !outFile.startsWith('-')) {
+      fs.mkdirSync(path.dirname(outFile), { recursive: true });
+      fs.writeFileSync(outFile, Buffer.from('00000018667479706d703432', 'hex'));
+    }
+    process.stdout.write('[fake] record start ok\n');
+    process.exit(0);
+  }
+  if (sub === 'stop') {
+    process.stdout.write('[fake] record stop ok\n');
+    process.exit(0);
+  }
+  process.exit(0);
+} else if (command === 'snapshot' && args.includes('--json')) {
+  out({
+    success: true,
+    data: {
+      viewport: { width: 390, height: 844 },
+      nodes: [
+        { ref: 'e1', label: '学习', type: 'Button', rect: { x: 20, y: 760, width: 80, height: 48 } },
+        { ref: 'e2', label: '我的', type: 'Button', rect: { x: 290, y: 760, width: 80, height: 48 } },
+      ],
+    },
+  });
+  process.exit(0);
+} else if (
+  ['open', 'press', 'click', 'wait', 'fill', 'type', 'longpress', 'scroll', 'back', 'home', 'close', 'snapshot', 'screenshot', 'boot', 'install'].includes(command)
+) {
+  // 模拟「更新弹窗挡路」场景：当 FAKE_POPUP_STATE_FILE 存在且包含 blocked 时，wait 失败；press 清除后恢复正常
+  const popupFlag = process.env.FAKE_POPUP_STATE_FILE;
+  if (popupFlag && fs.existsSync(popupFlag)) {
+    const st = fs.readFileSync(popupFlag, 'utf8').trim();
+    if (st === 'blocked' && command === 'wait' && args.join(' ').includes('学习')) {
+      process.stderr.write('Error (COMMAND_FAILED): wait timed out for selector: label="学习"\n');
+      process.exit(1);
+    }
+    if (st === 'blocked' && command === 'press' && args.join(' ').includes('跳过更新')) {
+      fs.writeFileSync(popupFlag, 'cleared');
+    }
+  }
+  // steps 引擎逐条调用这些命令，桩一律成功；screenshot 需要落一张图
+  if (command === 'screenshot' && flag('--out')) {
+    fs.mkdirSync(path.dirname(flag('--out')), { recursive: true });
+    fs.writeFileSync(flag('--out'), PNG_1PX);
+  }
+  process.stdout.write(`[fake] ${command} ok\n`);
+  process.exit(0);
+} else {
+  process.stderr.write(`fake agent-device: 不支持的命令 ${command}\n`);
+  process.exit(2);
+}
