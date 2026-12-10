@@ -3,7 +3,9 @@
 > 面向 iOS / Android 模拟器与真机的**项目级移动端自动化自测工作台 & MCP Server**。  
 > 底层基于 [agent-device](https://agent-device.dev/)，零第三方 npm 依赖（仅使用 Node.js 内置模块，要求 Node ≥ 20）。
 
-![iDeviceQa 工作台](docs/screenshots/workbench.png)
+![iDeviceQa 实操演示](docs/screenshots/demo.gif)
+
+> 🎬 [下载 / 查看高清 MP4 原版演示视频（1280×800 · 19s · 543 KB）](docs/screenshots/demo.mp4)
 
 ---
 
@@ -24,6 +26,11 @@
 ---
 
 ## 界面预览
+
+### 三栏可拖拽工作台
+左侧项目用例树 + 中栏实时投屏 / `.ad` 源码 / 分屏对照 + 右栏关键步骤截图胶片与彩色日志流，三栏竖线均支持拖拽调宽。
+
+![iDeviceQa 工作台](docs/screenshots/workbench.png)
 
 ### 项目列表弹窗 & 自我进化记忆
 点击顶栏左侧项目按钮弹出项目列表，支持按项目隔离脚本与运行数据；右侧沉淀该 App 的弹窗白名单、操作坑点与 AI 自动学到的经验，支持一键去重提纯。
