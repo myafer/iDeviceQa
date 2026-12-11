@@ -9,6 +9,7 @@ import { createNotifier } from './notify.mjs';
 import { createAiStepCache } from './ai-cache.mjs';
 import { createKnowledgeStore } from './knowledge.mjs';
 import { createProjectStore } from './projects.mjs';
+import { createDevicePool } from './devices-pool.mjs';
 import { createServer } from './server.mjs';
 
 const cfg = loadConfig();
@@ -27,16 +28,18 @@ const notifier = createNotifier(cfg);
 const aiCache = createAiStepCache(cfg.runsDir);
 const knowledge = createKnowledgeStore(cfg.runsDir);
 const projects = createProjectStore(cfg.runsDir, cfg.flowsDir);
+const devicePool = createDevicePool({ dataDir: cfg.runsDir });
 const runner = createRunner({
   cfg,
   store,
   aiCache,
   knowledge,
   projects,
+  devicePool,
   onFinished: (run) => notifier.onRunFinished(store.publicView(run)),
 });
 const automation = createAutomation({ cfg, runner });
-const server = createServer({ cfg, store, runner, automation, profiles, notifier, aiCache, knowledge, projects });
+const server = createServer({ cfg, store, runner, automation, profiles, notifier, aiCache, knowledge, projects, devicePool });
 
 server.listen(cfg.port, cfg.host, () => {
   const localHost = cfg.host === '0.0.0.0' ? '127.0.0.1' : cfg.host;

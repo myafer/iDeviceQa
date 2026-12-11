@@ -18,7 +18,7 @@ export const MCP_TOOLS = [
   },
   {
     name: 'qa_list_flows',
-    description: '列出 flows/ 目录下所有 .ad/.yaml 测试用例及其近期通过率统计。',
+    description: '列出 flows/ 目录下所有 .ad/.yaml/.md/.nl 测试用例（含自然语言用例）及其近期通过率统计。',
     inputSchema: { type: 'object', properties: {} },
   },
   {
@@ -34,12 +34,12 @@ export const MCP_TOOLS = [
   },
   {
     name: 'qa_save_flow',
-    description: '新建或更新指定 .ad 用例脚本，自动返回语法校验结果。',
+    description: '新建或更新指定 .ad（脚本模式）或 .md/.nl（自然语言模式）用例，自动返回语法校验结果。',
     inputSchema: {
       type: 'object',
       properties: {
-        path: { type: 'string', description: '用例相对路径，如 smoke/agent-check.ad' },
-        content: { type: 'string', description: '完整的 .ad 脚本内容' },
+        path: { type: 'string', description: '用例相对路径，如 smoke/agent-check.ad 或 smoke/login.md' },
+        content: { type: 'string', description: '完整的脚本或自然语言用例内容' },
       },
       required: ['path', 'content'],
     },
@@ -142,11 +142,11 @@ export function createMcpHandler({ cfg, store, runner }) {
     if (name === 'qa_save_flow') {
       const rel = String(args.path || '').trim();
       const target = safeJoin(cfg.flowsDir, rel);
-      if (!target || !/\.(ad|ya?ml)$/i.test(target)) throw new Error(`非法用例路径: ${rel}`);
+      if (!target || !/\.(ad|ya?ml|md|nl)$/i.test(target)) throw new Error(`非法用例路径: ${rel}`);
       const content = String(args.content ?? '');
       fs.mkdirSync(path.dirname(target), { recursive: true });
       fs.writeFileSync(target, content);
-      const steps = parseScript(content);
+      const steps = parseScript(content, { filePath: target });
       return { saved: true, path: rel, stepCount: steps.length };
     }
 

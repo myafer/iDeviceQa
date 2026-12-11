@@ -163,7 +163,8 @@ body {
 .dot.on { background: #10b981; }
 .dot.busy { background: #2563eb; animation: pulse 1.2s infinite; }
 .dot.pass { background: var(--pass); }
-.dot.fail { background: var(--fail); }
+.dot.warn { background: #f59e0b; }
+.dot.fail, .dot.bad { background: var(--fail); }
 @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .35; } }
 
 /* ── Views ──────────────────────────────────────────────────── */
@@ -732,12 +733,17 @@ input[type=checkbox] { width: auto; accent-color: var(--accent); cursor: pointer
 .inspector-toolbar, .inspector-quick {
   display: flex; align-items: center; gap: 6px;
 }
-.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 7px; overflow: hidden; background: #fff; }
+.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 7px; overflow: hidden; background: var(--surface); }
 .seg-btn {
   background: transparent; color: var(--muted); border: none; border-radius: 0;
   padding: 4px 9px; font-size: 11.5px; font-weight: 600;
 }
-.seg-btn.active { background: var(--accent); color: #fff; }
+.seg-btn:hover:not(.active) { color: var(--text); background: var(--accent-soft); filter: none; }
+.seg-btn.active { background: var(--accent); color: var(--accent-fg); }
+#mirrorInteractSeg { background: #18181b; border-color: #27272a; }
+#mirrorInteractSeg .seg-btn { color: #a1a1aa; }
+#mirrorInteractSeg .seg-btn:hover:not(.active) { color: #fafafa; background: #27272a; }
+#mirrorInteractSeg .seg-btn.active { background: #fafafa; color: #09090b; }
 
 .inspector-stage {
   flex: 1; min-height: 300px; background: #0f172a; border-radius: var(--radius);
@@ -847,9 +853,167 @@ input[type=checkbox] { width: auto; accent-color: var(--accent); cursor: pointer
   text-align: left; background: transparent; color: var(--text); border: none; border-radius: 5px;
   padding: 5px 10px; font-size: 12.5px; font-weight: 450; cursor: pointer;
 }
-.ctx-item:hover { background: var(--accent); color: #fff; filter: none; }
+.ctx-item:hover { background: var(--accent); color: var(--accent-fg); filter: none; }
 .ctx-item .ctx-key { font-family: var(--mono); font-size: 11px; color: var(--muted); }
 .ctx-item:hover .ctx-key { color: rgba(255, 255, 255, .85); }
 .ctx-item.danger { color: var(--fail); }
 .ctx-item.danger:hover { background: var(--fail); color: #fff; }
 .ctx-sep { height: 1px; background: var(--line); margin: 4px 6px; }
+
+/* ══ 设备池视图 ══════════════════════════════════════════════════ */
+.device-pool-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
+  gap: 12px;
+}
+.device-card {
+  background: var(--surface, var(--panel));
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 13px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  transition: border-color .15s ease, box-shadow .15s ease;
+}
+.device-card:hover {
+  border-color: var(--accent);
+}
+.device-card.is-running {
+  border-color: rgba(59, 130, 246, .55);
+}
+.device-card.is-leased {
+  border-color: rgba(245, 158, 11, .55);
+}
+.device-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+.device-card-title {
+  font-weight: 600;
+  font-size: 14px;
+  line-height: 1.3;
+  word-break: break-word;
+}
+.device-meta-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px 10px;
+  font-size: 12px;
+}
+.device-meta-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.device-meta-item .k {
+  color: var(--muted);
+  font-size: 11px;
+}
+.device-meta-item .v {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.device-status-box {
+  background: var(--bg-soft, rgba(128,128,128,.08));
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.device-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: auto;
+  padding-top: 2px;
+}
+.user-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface, var(--panel));
+}
+.code-box {
+  background: var(--bg-soft, rgba(0, 0, 0, .22));
+  border: 1px solid var(--border);
+  color: var(--text);
+  line-height: 1.5;
+}
+
+/* ══ Agent CLI 后台运行悬浮状态条 ════════════════════════════════ */
+.agent-cli-dock {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 1040;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 300px;
+  max-width: min(460px, calc(100vw - 32px));
+  padding: 10px 12px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, .28);
+}
+.agent-cli-dock.is-running {
+  border-color: rgba(59, 130, 246, .6);
+}
+.agent-cli-dock.is-done {
+  border-color: rgba(16, 185, 129, .65);
+}
+.agent-cli-dock.is-failed {
+  border-color: rgba(239, 68, 68, .65);
+}
+.agent-cli-dock .dock-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--muted);
+}
+.agent-cli-dock.is-running .dock-dot {
+  background: #3b82f6;
+  box-shadow: 0 0 0 4px rgba(59, 130, 246, .22);
+  animation: dockPulse 1.5s infinite;
+}
+.agent-cli-dock.is-done .dock-dot {
+  background: #10b981;
+}
+.agent-cli-dock.is-failed .dock-dot {
+  background: #ef4444;
+}
+.agent-cli-dock .dock-body {
+  flex: 1;
+  min-width: 0;
+  cursor: pointer;
+}
+.agent-cli-dock .dock-title {
+  font-size: 13px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.agent-cli-dock .dock-sub {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@keyframes dockPulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: .55; transform: scale(.86); }
+}

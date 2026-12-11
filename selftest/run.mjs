@@ -787,17 +787,64 @@ try {
       body: JSON.stringify({
         defaultProvider: 'qodercli',
         defaultModels: { qodercli: 'ultimate', claude: 'claude-sonnet-4-6' },
+        runtimeMode: 'agent',
       }),
     });
     const cliCfgRead = await request('/api/agent-cli/config');
     check(
-      'PUT/GET /api/agent-cli/config 持久化默认 CLI 与各 CLI 默认模型',
+      'PUT/GET /api/agent-cli/config 持久化默认 CLI、默认模型与 runtimeMode',
       cliCfgSave.status === 200 &&
         cliCfgRead.body?.config?.defaultProvider === 'qodercli' &&
         cliCfgRead.body?.config?.defaultModels?.qodercli === 'ultimate' &&
-        cliCfgRead.body?.config?.defaultModels?.claude === 'claude-sonnet-4-6',
+        cliCfgRead.body?.config?.defaultModels?.claude === 'claude-sonnet-4-6' &&
+        cliCfgRead.body?.config?.runtimeMode === 'agent',
     );
-    const { buildAgentTaskPrompt } = await import(path.join(rootDir, 'src/agent-cli.mjs'));
+    await request('/api/agent-cli/config', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ runtimeMode: 'auto' }),
+    });
+    const { buildAgentTaskPrompt, createPersistentAgentSession } = await import(path.join(rootDir, 'src/agent-cli.mjs'));
+    // 用 mock claude stream-json 可执行文件验证常驻 Agent 会话单进程多轮复用 + 优雅关闭
+    const mockClaudeBin = path.join(tmpDir, 'mock-claude-stream.mjs');
+    fs.writeFileSync(
+      mockClaudeBin,
+      `#!/usr/bin/env node
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let turn = 0;
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  turn += 1;
+  const payload = turn === 1
+    ? { done: false, reason: '点击首页', action: { command: 'press', args: ['label="首页"'] } }
+    : { pass: true, loading: false, reason: '断言通过 (turn 2)' };
+  process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: JSON.stringify(payload) }) + '\\n');
+});
+`,
+      'utf8',
+    );
+    fs.chmodSync(mockClaudeBin, 0o755);
+    const persistSess = createPersistentAgentSession({
+      cfg: { rootDir },
+      resolvedCli: { provider: 'claude', name: 'MockClaude', bin: mockClaudeBin, model: '' },
+      flowName: 'persist-test.ad',
+    });
+    const persIntent = await persistSess.planIntent({ intent: '点击首页', elements: [] });
+    const persAssert = await persistSess.verifyAssertion({ assertion: '已进入首页', elements: [] });
+    const stBeforeClose = persistSess.getStats();
+    persistSess.close();
+    const stAfterClose = persistSess.getStats();
+    check(
+      'createPersistentAgentSession 单进程常驻完成多轮 planIntent + verifyAssertion 并随用例结束关闭',
+      persIntent.shouldAct === true &&
+        persIntent.action?.command === 'press' &&
+        persAssert.ok === true &&
+        persAssert.status === 'pass' &&
+        stBeforeClose.turns === 2 &&
+        stBeforeClose.alive === true &&
+        stAfterClose.alive === false,
+    );
     const cliPrompt = buildAgentTaskPrompt({
       cfg: { flowsDir: path.join(rootDir, 'flows'), port: 4599 },
       goal: '跑通登录页',
@@ -819,6 +866,96 @@ try {
         cliPrompt.includes('青少年弹窗') &&
         cliPrompt.includes('[MEMORY]'),
     );
+
+    // ── 设备池、占用锁与多用户脚本调用 ─────────────────────────
+    const poolRes = await request('/api/devices/pool');
+    check(
+      'GET /api/devices/pool 返回宿主机信息、汇总与设备列表',
+      poolRes.status === 200 &&
+        Boolean(poolRes.body?.host?.hostname) &&
+        typeof poolRes.body?.summary?.total === 'number' &&
+        Array.isArray(poolRes.body?.devices),
+    );
+    const aliceCreate = await request('/api/users', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'alice', role: 'member' }),
+    });
+    const aliceToken = aliceCreate.body?.user?.token;
+    const aliceId = aliceCreate.body?.user?.id;
+    check(
+      'POST /api/users 创建团队成员并生成专属 API Token',
+      aliceCreate.status === 201 && Boolean(aliceId) && String(aliceToken || '').startsWith('dqa_'),
+    );
+    const meAsAlice = await request('/api/me', {
+      headers: { authorization: `Bearer ${aliceToken}` },
+    });
+    check(
+      '专属 Bearer Token 自动解析为对应多用户身份',
+      meAsAlice.status === 200 && meAsAlice.body?.actor?.name === 'alice' && meAsAlice.body?.actor?.via === 'token',
+    );
+    const leaseAlice = await request('/api/devices/lease', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${aliceToken}` },
+      body: JSON.stringify({ device: 'iPhone 16 Pro', platform: 'ios', ttlMinutes: 15, note: '回归调试' }),
+    });
+    check(
+      'POST /api/devices/lease 成功锁定设备并记录占用人',
+      leaseAlice.status === 200 && leaseAlice.body?.lease?.owner === 'alice' && leaseAlice.body?.lease?.remainingSec > 0,
+    );
+    const bobBlockedRun = await request('/api/runs', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-qa-user': 'bob' },
+      body: JSON.stringify({ flows: ['pass.ad'], platform: 'ios', device: 'iPhone 16 Pro' }),
+    });
+    check(
+      '他人向已被锁定调试的设备提交脚本返回 409 DEVICE_LOCKED',
+      bobBlockedRun.status === 409 && bobBlockedRun.body?.error === 'DEVICE_LOCKED',
+    );
+    const aliceOwnRun = await request('/api/runs', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${aliceToken}` },
+      body: JSON.stringify({ flows: ['pass.ad'], platform: 'ios', device: 'iPhone 16 Pro' }),
+    });
+    check(
+      '占用者本人可通过专属 Token 向已锁定设备提交脚本并记录 triggeredBy',
+      aliceOwnRun.status === 202 && aliceOwnRun.body?.run?.triggeredBy === 'alice',
+    );
+    const aliceUnleasedRun = await request('/api/runs', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${aliceToken}` },
+      body: JSON.stringify({ flows: ['pass.ad'], platform: 'ios', device: 'iPad Pro 13-inch' }),
+    });
+    check(
+      '已占用设备的用户向未占用的其他设备提交脚本返回 409 DEVICE_NOT_LEASED',
+      aliceUnleasedRun.status === 409 && aliceUnleasedRun.body?.error === 'DEVICE_NOT_LEASED',
+    );
+    const leaseAlice2 = await request('/api/devices/lease', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${aliceToken}` },
+      body: JSON.stringify({ device: 'iPad Pro 13-inch', platform: 'ios', ttlMinutes: 15 }),
+    });
+    const aliceSecondRun = await request('/api/runs', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${aliceToken}` },
+      body: JSON.stringify({ flows: ['pass.ad'], platform: 'ios', device: 'iPad Pro 13-inch' }),
+    });
+    check(
+      '同一用户可同时占用多台设备，并向全部已占用设备提交脚本',
+      leaseAlice2.status === 200 && aliceSecondRun.status === 202 && aliceSecondRun.body?.run?.triggeredBy === 'alice',
+    );
+    await request('/api/devices/lease', {
+      method: 'DELETE',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${aliceToken}` },
+      body: JSON.stringify({ device: 'iPad Pro 13-inch' }),
+    });
+    const releaseAlice = await request('/api/devices/lease', {
+      method: 'DELETE',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${aliceToken}` },
+      body: JSON.stringify({ device: 'iPhone 16 Pro' }),
+    });
+    check('DELETE /api/devices/lease 释放设备占用成功', releaseAlice.status === 200 && releaseAlice.body?.released === true);
+    if (aliceId) await request(`/api/users/${aliceId}`, { method: 'DELETE' });
 
     // 盲测找茬模式（Bug Hunt + Persona + 结构化 findings）
     const bugHuntRes = await request('/api/ai/explore', {
@@ -985,6 +1122,70 @@ try {
     );
 
     await request('/api/flows/' + popupFlow, { method: 'DELETE' });
+
+    // 5) 自然语言脚本模式（.md 保存、校验、直译+AI意图+AI断言端到端运行、编译转 .ad）
+    console.log('\n自然语言用例模式 (.md / .nl)');
+    const nlFlow = 'natural-login.md';
+    const nlContent = [
+      '# 登录与首页验收',
+      '应用: com.example.demo',
+      '',
+      '1. 打开应用 com.example.demo',
+      '2. 等待 100ms',
+      '- 向下滚动页面',
+      '- 如果出现活动弹窗就关闭它',
+      '- 验证：首页核心内容已正常展示',
+      '- 关闭应用',
+    ].join('\n');
+    const nlPut = await request('/api/flows/' + nlFlow, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ content: nlContent }),
+    });
+    check(
+      'PUT /api/flows/natural-login.md 保存并识别为自然语言模式',
+      nlPut.status === 200 &&
+        nlPut.body?.validation?.ok === true &&
+        nlPut.body?.validation?.mode === 'natural' &&
+        nlPut.body?.validation?.stepCount === 6 &&
+        nlPut.body?.validation?.naturalSummary?.direct === 4 &&
+        nlPut.body?.validation?.naturalSummary?.intent === 1 &&
+        nlPut.body?.validation?.naturalSummary?.assert === 1,
+      JSON.stringify(nlPut.body?.validation),
+    );
+    const nlList = await request('/api/flows');
+    check(
+      'GET /api/flows 包含自然语言用例并标记 mode=natural',
+      (nlList.body?.flows || []).some((f) => f.path === nlFlow && f.mode === 'natural'),
+    );
+    const nlRunSubmit = await request('/api/runs', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ flows: [nlFlow], engine: 'steps', screenshotMode: 'none', recordVideo: false }),
+    });
+    check('POST /api/runs 提交自然语言用例成功', nlRunSubmit.status === 202 && Boolean(nlRunSubmit.body?.run?.id));
+    const nlRunDone = await waitForRun(nlRunSubmit.body.run.id, ['passed'], 20000);
+    check(
+      '自然语言用例端到端运行通过（直译 + AI意图 + AI断言）',
+      nlRunDone.status === 'passed' && nlRunDone.summary?.passed === 1,
+      JSON.stringify(nlRunDone.summary),
+    );
+    const nlCompile = await request('/api/flows/compile-natural', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ flow: nlFlow, save: true, targetPath: 'natural-login.ad' }),
+    });
+    check(
+      'POST /api/flows/compile-natural 一键转换为确定性 .ad 并复用 AI 缓存',
+      nlCompile.status === 200 &&
+        nlCompile.body?.savedPath === 'natural-login.ad' &&
+        nlCompile.body?.validation?.ok === true &&
+        String(nlCompile.body?.script || '').includes('open com.example.demo') &&
+        String(nlCompile.body?.script || '').includes('ai-assert'),
+      JSON.stringify(nlCompile.body),
+    );
+    await request('/api/flows/' + nlFlow, { method: 'DELETE' });
+    await request('/api/flows/natural-login.ad', { method: 'DELETE' });
   } finally {
     mockAiServer.close();
   }

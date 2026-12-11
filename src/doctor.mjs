@@ -32,7 +32,7 @@ async function runLintFlows() {
   let warnCount = 0;
   for (const flow of flows) {
     const content = fs.readFileSync(flow.absolutePath, 'utf8');
-    const res = validateScript(content);
+    const res = validateScript(content, { filePath: flow.path });
     if (res.ok) {
       ok(`${flow.path} (${res.stepCount} 步${res.warnings.length ? `, ${res.warnings.length} 警告` : ''})`);
       for (const w of res.warnings) {

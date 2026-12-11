@@ -41,6 +41,27 @@ export const CHIPS = [
   { label: 'close', insert: 'close' },
 ];
 
+export const NATURAL_CHIPS = [
+  { label: '📱 打开应用', insert: '打开应用 com.example.app' },
+  { label: '⏱ 等待 2 秒', insert: '等待 2 秒' },
+  { label: '👆 点击按钮', insert: '点击「」按钮' },
+  { label: '⌨️ 输入文本', insert: '在「」输入框输入 ""' },
+  { label: '📜 向下滚动', insert: '向下滚动页面' },
+  { label: '🚫 关弹窗', insert: '如果出现活动弹窗、更新提示或权限框就关闭它' },
+  { label: '✅ 断言验证', insert: '验证：页面正常展示核心内容且无报错弹窗' },
+  { label: '↩ 返回', insert: '返回上一页' },
+  { label: '⏹ 关闭应用', insert: '关闭应用' },
+];
+
+export function isNaturalFlowPath(flowPath, content = '') {
+  if (flowPath && /\.(md|nl)$/i.test(String(flowPath))) return true;
+  if (content) {
+    const head = String(content).split(/\r?\n/).slice(0, 12);
+    if (head.some((l) => /^\s*#?\s*@?mode\s*[:=]\s*(natural|nl|markdown)\b/i.test(l))) return true;
+  }
+  return false;
+}
+
 export function esc(v) {
   return String(v == null ? '' : v).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 }
@@ -81,8 +102,35 @@ export function toast(msg) {
   toastTimer = setTimeout(() => el.classList.add('hidden'), 2600);
 }
 
+export function getCurrentUserName() {
+  return (localStorage.getItem('device_qa_user_name') || '').trim();
+}
+
+export function setCurrentUserName(name) {
+  const clean = String(name || '').trim().slice(0, 48);
+  if (clean) localStorage.setItem('device_qa_user_name', clean);
+  else localStorage.removeItem('device_qa_user_name');
+  return clean;
+}
+
+export function getCurrentUserToken() {
+  return (localStorage.getItem('device_qa_user_token') || '').trim();
+}
+
+export function setCurrentUserToken(token) {
+  const clean = String(token || '').trim();
+  if (clean) localStorage.setItem('device_qa_user_token', clean);
+  else localStorage.removeItem('device_qa_user_token');
+  return clean;
+}
+
 export async function api(pathname, options = {}) {
-  const res = await fetch(pathname, options);
+  const headers = new Headers(options.headers || {});
+  const userName = getCurrentUserName();
+  const userToken = getCurrentUserToken();
+  if (userName && !headers.has('x-qa-user')) headers.set('x-qa-user', userName);
+  if (userToken && !headers.has('authorization')) headers.set('authorization', `Bearer ${userToken}`);
+  const res = await fetch(pathname, { ...options, headers });
   const text = await res.text();
   let body = null;
   try {

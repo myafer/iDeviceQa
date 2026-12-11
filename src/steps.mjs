@@ -8,7 +8,7 @@ import { formatProjectContextForPrompt } from './projects.mjs';
 import { listDevices, sessionNameForDevice } from './agentdev.mjs';
 import { checkRecentCrash } from './diagnostics.mjs';
 import { captureFastFrame, resolveDeviceTarget } from './stream.mjs';
-import { resolveDefaultAgentCli, runAgentCliSingleHeal } from './agent-cli.mjs';
+import { resolveDefaultAgentCli, runAgentCliSingleHeal, readAgentCliRuntimeMode, createPersistentAgentSession } from './agent-cli.mjs';
 
 /**
  * `.ad` 脚本的逐步执行器（降级引擎）。
@@ -65,7 +65,343 @@ export function tokenize(line) {
   return out;
 }
 
-export function parseScript(text) {
+export const NATURAL_FLOW_EXTS = new Set(['.md', '.nl']);
+
+const NATIVE_AD_COMMANDS = new Set([
+  'open', 'install', 'install-from-source', 'devices', 'apps', 'boot', 'close', 'screenshot',
+  'record', 'logs', 'network', 'perf', 'trace', 'replay', 'test', 'batch', 'session', 'alert',
+  'keyboard', 'clipboard', 'settings', 'gesture', 'press', 'click', 'fill', 'longpress', 'hover',
+  'scroll', 'back', 'snapshot', 'wait', 'is', 'get', 'find', 'type', 'appstate', 'app-switcher',
+  'home', 'lock-screen', 'orientation', 'shake', 'hardware-button', 'action-button', 'push',
+  'telephony', 'tv-remote', 'focus', 'fold', 'trigger-app-event', 'uninstall', 'reinstall', 'shutdown',
+  'ai', 'ai-assert', 'include', 'runFlow', 'reset-app', 'hook',
+]);
+
+export function isNaturalFlowPath(filePath) {
+  if (!filePath || typeof filePath !== 'string') return false;
+  return NATURAL_FLOW_EXTS.has(path.extname(filePath).toLowerCase());
+}
+
+export function isNaturalScript(text, filePath = null) {
+  if (isNaturalFlowPath(filePath)) return true;
+  const head = String(text || '').split(/\r?\n/).slice(0, 12);
+  for (const line of head) {
+    if (/^\s*#?\s*@?mode\s*[:=]\s*(natural|nl|markdown)\b/i.test(line)) return true;
+  }
+  return false;
+}
+
+/** 清理自然语言步骤前的列表符号、编号、复选框与首尾冗余修饰 */
+function stripNaturalPrefix(line) {
+  let s = String(line || '').trim();
+  // 复选框：- [ ] / * [x]
+  s = s.replace(/^[-*•]\s*\[[ xX]\]\s*/, '');
+  // 无序列表：- / * / •
+  s = s.replace(/^[-*•]\s+/, '');
+  // 有序列表：1. / 1、 / 步骤1： / Step 1:
+  s = s.replace(/^(?:(?:步骤|Step)\s*)?\d+\s*[.、:：)\]]\s*/i, '');
+  // 去掉首尾成对 Markdown 加粗（如 **点击登录**）
+  const boldOnly = s.match(/^\*\*([^*]+)\*\*$/);
+  if (boldOnly) s = boldOnly[1].trim();
+  return s.trim();
+}
+
+/** 从自然语言文本中提取显式声明的目标 App（如 `应用: com.example.app`） */
+export function extractNaturalAppId(text) {
+  const lines = String(text || '').split(/\r?\n/);
+  for (const raw of lines) {
+    const trimmed = stripNaturalPrefix(raw);
+    const m = trimmed.match(/^(?:\*\*)?(?:应用|App|APP|appId|包名|Bundle\s*ID)(?:\*\*)?\s*[:：]\s*`?([A-Za-z][A-Za-z0-9_.-]*\.[A-Za-z0-9_.-]+)`?/i);
+    if (m) return m[1].trim();
+    const openMatch = trimmed.match(/^(?:打开|启动|进入|冷启动|重新打开|open|launch)\s*(?:应用|App|APP|软件|程序)?\s*[:：]?\s*`?([A-Za-z][A-Za-z0-9_.-]*\.[A-Za-z0-9_.-]+)`?/i);
+    if (openMatch) return openMatch[1].trim();
+  }
+  return null;
+}
+
+/**
+ * 解析单行自然语言步骤为标准可执行 step 对象（或 null 表示非步骤行）。
+ * 支持：
+ * - 混写原生 `.ad` 指令（open / wait / press / scroll / include / ai / ai-assert / close 等）
+ * - 高频中文/英文确定性直译（打开应用、关闭应用、等待 N 秒、上下左右滚动、返回、Home、截图）
+ * - 断言/验证/预期 → `ai-assert`
+ * - 其余自然语言操作 → `ai`
+ */
+export function parseNaturalLine(rawLine, lineNo = 1, { defaultAppId = null } = {}) {
+  const trimmed = String(rawLine || '').trim();
+  if (!trimmed) return null;
+  // 忽略注释、Markdown 标题、分隔线、引用块、代码块围栏
+  if (
+    trimmed.startsWith('#') ||
+    trimmed.startsWith('>') ||
+    trimmed.startsWith('```') ||
+    /^[-*_]{3,}$/.test(trimmed)
+  ) {
+    return null;
+  }
+
+  const clean = stripNaturalPrefix(trimmed);
+  if (!clean) return null;
+
+  // 元数据声明行（如 `应用: com.xxx` / `前提: ...` / `前置条件: ...` / `标签: ...`）不单独成步
+  if (/^(?:\*\*)?(?:应用|App|APP|appId|包名|Bundle\s*ID|标签|Tags?|说明|描述|备注|前置条件|前提)(?:\*\*)?\s*[:：]/i.test(clean)) {
+    return null;
+  }
+
+  // 1. 混写原生 `.ad` 命令直通（行首是已知命令且为 ASCII 风格）
+  const tokens = tokenize(clean);
+  if (tokens.length && NATIVE_AD_COMMANDS.has(tokens[0])) {
+    const first = tokens[0];
+    // 防止英文自然语言恰好以 "open the settings page" 或 "wait until home loads" 误当原生命令
+    const looksLikeNative =
+      first === 'ai' ||
+      first === 'ai-assert' ||
+      first === 'close' ||
+      first === 'back' ||
+      first === 'home' ||
+      first === 'screenshot' ||
+      first === 'include' ||
+      first === 'runFlow' ||
+      first === 'reset-app' ||
+      first === 'hook' ||
+      (first === 'open' && tokens.length >= 2 && /[.=:/]/.test(tokens[1])) ||
+      (first === 'wait' && tokens.length >= 2 && (/^\d+$/.test(tokens[1]) || /=/.test(tokens[1]))) ||
+      (first === 'scroll' && tokens.length >= 2 && /^(up|down|left|right)$/i.test(tokens[1])) ||
+      (['press', 'click', 'fill', 'longpress', 'find', 'is', 'get', 'alert', 'type'].includes(first) &&
+        (tokens.length === 1 || /[="'@]/.test(clean)));
+    if (looksLikeNative) {
+      return {
+        command: first,
+        args: tokens.slice(1),
+        line: lineNo,
+        raw: trimmed,
+        naturalKind: first === 'ai' ? 'intent' : first === 'ai-assert' ? 'assert' : 'native',
+        originalText: clean,
+      };
+    }
+  }
+
+  // 2. 高频确定性自然语言直译（0-token 执行）
+  // 2.1 打开指定包名应用
+  const openWithId = clean.match(
+    /^(?:打开|启动|进入|冷启动|重新打开|open|launch)\s*(?:应用|App|APP|软件|程序)?\s*[:：]?\s*`?([A-Za-z][A-Za-z0-9_.-]*\.[A-Za-z0-9_.-]+)`?(?:\s*(?:应用|App|APP))?$/i,
+  );
+  if (openWithId) {
+    return {
+      command: 'open',
+      args: [openWithId[1]],
+      line: lineNo,
+      raw: trimmed,
+      naturalKind: 'direct',
+      originalText: clean,
+    };
+  }
+  // 2.2 打开默认应用（依赖文件顶部 `应用: xxx` 或项目配置 appId）
+  if (
+    defaultAppId &&
+    /^(?:打开|启动|冷启动|重新打开)\s*(?:应用|App|APP|目标应用|当前应用|主应用|测试应用)$/.test(clean)
+  ) {
+    return {
+      command: 'open',
+      args: [defaultAppId],
+      line: lineNo,
+      raw: trimmed,
+      naturalKind: 'direct',
+      originalText: clean,
+    };
+  }
+
+  // 2.3 关闭应用
+  if (/^(?:关闭|退出|结束|杀掉)\s*(?:应用|App|APP|当前应用|目标应用|测试|会话)?$/i.test(clean) || /^(?:close|exit|quit)\s*(?:app)?$/i.test(clean)) {
+    return {
+      command: 'close',
+      args: [],
+      line: lineNo,
+      raw: trimmed,
+      naturalKind: 'direct',
+      originalText: clean,
+    };
+  }
+
+  // 2.4 纯时间等待（如 `等待 3 秒` / `等待 1500ms` / `等 2s`）
+  const waitMatch = clean.match(/^(?:等待|等|休眠|暂停|sleep|wait)\s*(?:约|大约)?\s*(\d+(?:\.\d+)?)\s*(毫秒|ms|秒钟|秒|s)?$/i);
+  if (waitMatch) {
+    const val = Number(waitMatch[1]);
+    const unit = (waitMatch[2] || '').toLowerCase();
+    const ms =
+      unit === 'ms' || unit === '毫秒'
+        ? Math.round(val)
+        : unit === 's' || unit === '秒' || unit === '秒钟'
+          ? Math.round(val * 1000)
+          : val <= 60
+            ? Math.round(val * 1000)
+            : Math.round(val);
+    if (Number.isFinite(ms) && ms > 0) {
+      return {
+        command: 'wait',
+        args: [String(ms)],
+        line: lineNo,
+        raw: trimmed,
+        naturalKind: 'direct',
+        originalText: clean,
+      };
+    }
+  }
+
+  // 2.5 滚动 / 滑动
+  if (/^(?:(?:向|往)?下(?:滚动|滑动|滑|翻页)|(?:向)?上滑)(?:页面|屏幕|列表|一屏)?$/i.test(clean) || /^scroll\s+down$/i.test(clean)) {
+    return { command: 'scroll', args: ['down'], line: lineNo, raw: trimmed, naturalKind: 'direct', originalText: clean };
+  }
+  if (/^(?:(?:向|往)?上(?:滚动|滑动|滑|翻页)|(?:向)?下拉)(?:页面|屏幕|列表|一屏)?$/i.test(clean) || /^scroll\s+up$/i.test(clean)) {
+    return { command: 'scroll', args: ['up'], line: lineNo, raw: trimmed, naturalKind: 'direct', originalText: clean };
+  }
+  if (/^(?:向|往)?左(?:滚动|滑动|滑|翻页)(?:页面|屏幕|列表)?$/i.test(clean) || /^scroll\s+left$/i.test(clean)) {
+    return { command: 'scroll', args: ['left'], line: lineNo, raw: trimmed, naturalKind: 'direct', originalText: clean };
+  }
+  if (/^(?:向|往)?右(?:滚动|滑动|滑|翻页)(?:页面|屏幕|列表)?$/i.test(clean) || /^scroll\s+right$/i.test(clean)) {
+    return { command: 'scroll', args: ['right'], line: lineNo, raw: trimmed, naturalKind: 'direct', originalText: clean };
+  }
+
+  // 2.6 返回 / Home / 截图
+  if (/^(?:点击|按)?(?:系统)?返回(?:上一页|上一步|键)?$/i.test(clean) || /^go\s+back$/i.test(clean)) {
+    return { command: 'back', args: [], line: lineNo, raw: trimmed, naturalKind: 'direct', originalText: clean };
+  }
+  if (/^(?:回到桌面|返回桌面|按\s*Home\s*键|返回主屏(?:幕)?)$/i.test(clean)) {
+    return { command: 'home', args: [], line: lineNo, raw: trimmed, naturalKind: 'direct', originalText: clean };
+  }
+  if (/^(?:截图|截屏|保存截图|拍一张截图)$/i.test(clean)) {
+    return { command: 'screenshot', args: [], line: lineNo, raw: trimmed, naturalKind: 'direct', originalText: clean };
+  }
+
+  // 3. 断言 / 验证 / 预期 → ai-assert
+  const assertMatch = clean.match(
+    /^(?:\*\*)?(?:断言|验证|检查|校验|预期(?:结果)?|期望(?:结果)?|assert|verify|expect|check)(?:\*\*)?\s*(?:[:：]\s*|\s+)(.+)$/i,
+  );
+  if (assertMatch && assertMatch[1].trim()) {
+    return {
+      command: 'ai-assert',
+      args: [assertMatch[1].trim()],
+      line: lineNo,
+      raw: trimmed,
+      naturalKind: 'assert',
+      originalText: clean,
+    };
+  }
+  const ensureMatch = clean.match(/^(?:确保|确认|验证|检查|断言)(.+)$/);
+  if (ensureMatch && ensureMatch[1].trim().length >= 2) {
+    return {
+      command: 'ai-assert',
+      args: [ensureMatch[1].trim()],
+      line: lineNo,
+      raw: trimmed,
+      naturalKind: 'assert',
+      originalText: clean,
+    };
+  }
+
+  // 4. 其余自然语言操作步骤 → ai
+  const intentText = clean.replace(/^(?:\*\*)?(?:操作|步骤|执行)(?:\*\*)?\s*[:：]\s*/, '').trim();
+  return {
+    command: 'ai',
+    args: [intentText || clean],
+    line: lineNo,
+    raw: trimmed,
+    naturalKind: 'intent',
+    originalText: clean,
+  };
+}
+
+/** 解析整份自然语言 / Markdown 测试用例为标准步骤列表 */
+export function parseNaturalScript(text, { defaultAppId = null } = {}) {
+  const content = String(text || '');
+  const declaredAppId = extractNaturalAppId(content) || defaultAppId || null;
+  const rawLines = content.split(/\r?\n/);
+  const steps = [];
+  let inCodeBlock = false;
+  let declaredAppLine = null;
+
+  for (let idx = 0; idx < rawLines.length; idx += 1) {
+    const trimmed = rawLines[idx].trim();
+    if (trimmed.startsWith('```')) {
+      inCodeBlock = !inCodeBlock;
+      continue;
+    }
+    if (inCodeBlock) continue;
+
+    if (
+      !declaredAppLine &&
+      /^(?:[-*•]\s*)?(?:\*\*)?(?:应用|App|APP|appId|包名|Bundle\s*ID)(?:\*\*)?\s*[:：]\s*`?([A-Za-z][A-Za-z0-9_.-]*\.[A-Za-z0-9_.-]+)`?/i.test(trimmed)
+    ) {
+      declaredAppLine = idx + 1;
+    }
+
+    const step = parseNaturalLine(rawLines[idx], idx + 1, { defaultAppId: declaredAppId });
+    if (step) steps.push(step);
+  }
+
+  // 若文件顶部声明了 `应用: com.xxx`，但正文里没显式写「打开应用」，自动在首步补一条 open
+  if (declaredAppId && declaredAppLine && steps.length && !steps.some((s) => s.command === 'open' || s.command === 'include' || s.command === 'runFlow')) {
+    steps.unshift({
+      command: 'open',
+      args: [declaredAppId],
+      line: declaredAppLine,
+      raw: `open ${declaredAppId}`,
+      naturalKind: 'direct',
+      originalText: `打开应用 ${declaredAppId}`,
+    });
+  }
+
+  return steps;
+}
+
+/** 将自然语言用例一键编译/固化为确定性 `.ad` 脚本（命中 AI 缓存时直接替换为选择器命令） */
+export function compileNaturalToAd(text, { defaultAppId = null, aiCache = null, flow = null, platform = 'ios', formatActionLine = null } = {}) {
+  const steps = parseNaturalScript(text, { defaultAppId });
+  const lines = ['# 由自然语言用例转换生成（可继续编辑微调）'];
+  // 保留原文件中的元信息注释（如 # @state: guest）
+  for (const raw of String(text || '').split(/\r?\n/)) {
+    const t = raw.trim();
+    if (/^#\s*@(?:state|tag|owner|priority)\b/i.test(t)) lines.push(t);
+  }
+  let frozenCount = 0;
+  for (const s of steps) {
+    if (s.command === 'ai') {
+      const intent = s.args.join(' ').trim();
+      const cached = aiCache && flow ? aiCache.get({ flow, platform, intent }) : null;
+      if (cached && cached.action?.command) {
+        const detLine = cached.line || (typeof formatActionLine === 'function' ? formatActionLine(cached.action) : null);
+        if (detLine) {
+          lines.push(`# nl: ${s.originalText || intent}`);
+          lines.push(detLine);
+          frozenCount += 1;
+          continue;
+        }
+      }
+      lines.push(`ai ${JSON.stringify(intent)}`);
+      continue;
+    }
+    if (s.command === 'ai-assert') {
+      const assertion = s.args.join(' ').trim();
+      lines.push(`ai-assert ${JSON.stringify(assertion)}`);
+      continue;
+    }
+    const formattedArgs = s.args.map((a) => (/[\s"'`]/.test(a) ? JSON.stringify(a) : a));
+    lines.push([s.command, ...formattedArgs].join(' ').trim());
+  }
+  if (steps.length && steps[steps.length - 1].command !== 'close') {
+    lines.push('close');
+  }
+  return {
+    script: lines.join('\n') + '\n',
+    stepCount: steps.length,
+    frozenCount,
+  };
+}
+
+export function parseScript(text, options = {}) {
+  if (isNaturalScript(text, options.filePath)) {
+    return parseNaturalScript(text, { defaultAppId: options.defaultAppId || null });
+  }
   const steps = [];
   const rawLines = String(text).split(/\r?\n/);
   for (let idx = 0; idx < rawLines.length; idx += 1) {
@@ -81,7 +417,7 @@ export function parseScript(text) {
  * 展开脚本中的 `include <path>` / `runFlow <path>` 子流程（支持内联 KEY=VAL 变量覆盖、
  * 循环引用检测、目录越界防护，以及默认剥离被引用子流程末尾的 close 避免提前关掉会话）。
  */
-export function expandScriptSteps(scriptPath, flowsDir, visited = new Set(), inheritedEnv = null) {
+export function expandScriptSteps(scriptPath, flowsDir, visited = new Set(), inheritedEnv = null, options = {}) {
   const resolvedRoot = path.resolve(flowsDir);
   const absPath = path.resolve(scriptPath);
   if (absPath !== resolvedRoot && !absPath.startsWith(resolvedRoot + path.sep)) {
@@ -95,7 +431,10 @@ export function expandScriptSteps(scriptPath, flowsDir, visited = new Set(), inh
   nextVisited.add(absPath);
 
   const relSelf = path.relative(resolvedRoot, absPath).split(path.sep).join('/');
-  const rawSteps = parseScript(fs.readFileSync(absPath, 'utf8'));
+  const rawSteps = parseScript(fs.readFileSync(absPath, 'utf8'), {
+    filePath: absPath,
+    defaultAppId: options.defaultAppId || null,
+  });
   const expanded = [];
 
   for (const step of rawSteps) {
@@ -537,7 +876,10 @@ export async function runScripts({ cfg, run, entry, write, onStep, aiCache = nul
   const recordVideo = Boolean(req.recordVideo);
   const keepVideoOnPass = req.keepVideoOnPass !== false;
   const hasChatAi = isAiConfigured(cfg);
-  const hasGlobalAgent = req.aiHeal !== false && !hasChatAi ? Boolean(await resolveDefaultAgentCli(cfg).catch(() => null)) : false;
+  const runtimeMode = readAgentCliRuntimeMode(cfg);
+  const resolvedAgentCli = runtimeMode === 'api' ? null : await resolveDefaultAgentCli(cfg).catch(() => null);
+  const usePersistentAgent = Boolean(resolvedAgentCli) && (runtimeMode === 'agent' || (runtimeMode === 'auto' && !hasChatAi));
+  const hasGlobalAgent = Boolean(resolvedAgentCli) && runtimeMode !== 'api';
   const aiEnabled = req.aiHeal !== false && (hasChatAi || hasGlobalAgent);
   const useAiCache = req.useAiCache !== false && Boolean(aiCache);
   const continueOnError = Boolean(req.continueOnError);
@@ -566,9 +908,13 @@ export async function runScripts({ cfg, run, entry, write, onStep, aiCache = nul
       if (entry.canceled || entry.timedOut) break;
 
       const rel = scriptPath.slice(cfg.flowsDir.length + 1);
+      const preProj = projects ? projects.resolve({ flowPath: rel }) : null;
+      const isNaturalCase = isNaturalFlowPath(scriptPath);
       let steps;
       try {
-        steps = expandScriptSteps(scriptPath, cfg.flowsDir);
+        steps = expandScriptSteps(scriptPath, cfg.flowsDir, new Set(), null, {
+          defaultAppId: preProj?.appIds?.[0] || null,
+        });
       } catch (err) {
         cases.push({ name: repeatCount > 1 ? `${rel} [第${rep}/${repeatCount}轮]` : rel, status: 'failed', durationMs: 0, message: `脚本读取/展开失败: ${err.message}`, steps: [] });
         continue;
@@ -585,7 +931,7 @@ export async function runScripts({ cfg, run, entry, write, onStep, aiCache = nul
         const dataSuffix = datasetRows.length > 1 ? ` [数据#${dataIdx + 1}]` : '';
         const caseName = `${rel}${repSuffix}${dataSuffix}`;
         const flowSlug = safeSlug(
-          `${rel}${repeatCount > 1 ? `-rep${rep}` : ''}${datasetRows.length > 1 ? `-d${dataIdx + 1}` : ''}`.replace(/\.(ad|ya?ml)$/i, ''),
+          `${rel}${repeatCount > 1 ? `-rep${rep}` : ''}${datasetRows.length > 1 ? `-d${dataIdx + 1}` : ''}`.replace(/\.(ad|ya?ml|md|nl)$/i, ''),
           48,
         );
       const caseStartedAt = Date.now();
@@ -637,7 +983,7 @@ export async function runScripts({ cfg, run, entry, write, onStep, aiCache = nul
         const origStepsRef = steps;
         steps = runSteps;
         write(
-          `▶ ${caseName}（${steps.length} 步${includeTag}${kbTag}${recordVideo ? ' · 录屏' : ''}${screenshotMode !== 'none' ? ` · 截图:${screenshotMode}` : ''}${aiEnabled ? ' · AI自愈' : ''}${useAiCache ? ' · AI缓存' : ''}${attemptTag}）\n`,
+          `▶ ${caseName}（${steps.length} 步${isNaturalCase ? ' · 💬自然语言' : ''}${includeTag}${kbTag}${recordVideo ? ' · 录屏' : ''}${screenshotMode !== 'none' ? ` · 截图:${screenshotMode}` : ''}${aiEnabled ? ' · AI自愈' : ''}${useAiCache ? ' · AI缓存' : ''}${attemptTag}）\n`,
         );
         let failure = null;
         let closed = false;
@@ -747,6 +1093,18 @@ export async function runScripts({ cfg, run, entry, write, onStep, aiCache = nul
           }
         };
 
+        let agentSession = usePersistentAgent
+          ? createPersistentAgentSession({
+              cfg,
+              resolvedCli: resolvedAgentCli,
+              flowName: rel,
+              platform: req.platform,
+              device: req.device || '',
+              appKnowledge: appKnowledgeText,
+              onLog: write,
+            })
+          : null;
+
         // 干净冷启动：跑用例前先清掉残留会话，避免上次跑完停在脏页面或旧状态
         if (req.cleanLaunch && steps[0]?.command === 'open') {
           write(`  🧹 干净冷启动：先清理残留会话再启动应用…\n`);
@@ -815,6 +1173,10 @@ export async function runScripts({ cfg, run, entry, write, onStep, aiCache = nul
           if (finalShot) stepRecord.screenshot = finalShot;
         }
         await stopRecording();
+    if (agentSession) {
+      agentSession.close();
+      agentSession = null;
+    }
       }
 
       const stepStarted = Date.now();
@@ -888,8 +1250,8 @@ export async function runScripts({ cfg, run, entry, write, onStep, aiCache = nul
           continue;
         }
 
-        if (!isAiConfigured(cfg)) {
-          const detail = '未配置 AI 模型（请在 config.json 的 ai.apiKey 或环境变量 DEVICE_QA_AI_API_KEY 中配置）';
+        if (!hasChatAi && !agentSession) {
+          const detail = '未配置 AI 模型且未检测到可用的本机 Agent CLI（请在「⚙ 设置」配置本机 Agent CLI 或 config.json 的 ai.apiKey）';
           stepRecord.status = 'failed';
           stepRecord.error = detail;
           stepRecord.durationMs = Date.now() - stepStarted;
@@ -918,7 +1280,8 @@ export async function runScripts({ cfg, run, entry, write, onStep, aiCache = nul
             platform: req.platform,
             device: req.device,
             forAi: true,
-            skipSnapshot: isAssert,
+            // 仅纯视觉 VLM API 可以跳过控件树只看图；常驻 Agent CLI 底层可能是纯文本模型，必须保留最新控件树！
+            skipSnapshot: isAssert && !agentSession,
             targetCache: resolvedTarget,
             useNativeFastShot: useNativeSimctl,
           });
@@ -938,13 +1301,20 @@ export async function runScripts({ cfg, run, entry, write, onStep, aiCache = nul
                       targetCache: resolvedTarget,
                       useNativeFastShot: useNativeSimctl,
                     });
-              const plan = await planIntentStep(cfg, {
-                intent: textArg,
-                attemptHistory: intentHistory,
-                elements: curSnap.elements,
-                imageBase64: curSnap.image,
-                appKnowledge: appKnowledgeText,
-              });
+              const plan = agentSession
+                ? await agentSession.planIntent({
+                    intent: textArg,
+                    attemptHistory: intentHistory,
+                    elements: curSnap.elements,
+                    imageBase64: curSnap.image,
+                  })
+                : await planIntentStep(cfg, {
+                    intent: textArg,
+                    attemptHistory: intentHistory,
+                    elements: curSnap.elements,
+                    imageBase64: curSnap.image,
+                    appKnowledge: appKnowledgeText,
+                  });
               if (!plan.shouldAct || !plan.action?.command) {
                 write(`  🤖 AI 意图跳过：${plan.reason || '当前无需操作'}\n`);
                 stepRecord.healNote = plan.reason || '无需操作';
@@ -1016,18 +1386,26 @@ export async function runScripts({ cfg, run, entry, write, onStep, aiCache = nul
                       platform: req.platform,
                       device: req.device,
                       forAi: true,
-                      skipSnapshot: true,
+                      skipSnapshot: !agentSession,
                       targetCache: resolvedTarget,
                       useNativeFastShot: useNativeSimctl,
                     });
-              const verdict = await verifyAssertionStep(cfg, {
-                assertion: textArg,
-                elements: curSnap.elements,
-                imageBase64: curSnap.image,
-                attempt,
-                maxAttempts,
-                attemptHistory: assertHistory,
-              });
+              const verdict = agentSession
+                ? await agentSession.verifyAssertion({
+                    assertion: textArg,
+                    elements: curSnap.elements,
+                    imageBase64: curSnap.image,
+                    attempt,
+                    maxAttempts,
+                  })
+                : await verifyAssertionStep(cfg, {
+                    assertion: textArg,
+                    elements: curSnap.elements,
+                    imageBase64: curSnap.image,
+                    attempt,
+                    maxAttempts,
+                    attemptHistory: assertHistory,
+                  });
               const status = verdict.status || (verdict.ok ? 'pass' : 'fail');
               lastReason = verdict.reason || textArg;
 
@@ -1484,29 +1862,64 @@ export async function runScripts({ cfg, run, entry, write, onStep, aiCache = nul
           }
         }
 
+        // ── 瞬态抖动 0-token 轻重试：scroll 惯性未稳 / 页面转场动画半拍未落定 ──
+        if (
+          !healed &&
+          ['press', 'click', 'fill', 'longpress'].includes(step.command) &&
+          /did not match|not found|not hittable|element.*not visible/i.test(detail) &&
+          !entry.canceled &&
+          !entry.timedOut
+        ) {
+          await new Promise((r) => setTimeout(r, 700));
+          if (!entry.canceled && !entry.timedOut) {
+            const softRetry = await runWithRunnerRecovery(execArgs);
+            if (softRetry.code === 0) {
+              healed = true;
+              stepRecord.durationMs = Date.now() - stepStarted;
+              write(`  ✓ 第 ${i + 1}/${steps.length} 步 (L${step.line})：瞬态缓冲重试通过（${stepRecord.durationMs}ms）\n`);
+            }
+          }
+        }
+
         // ── 崩溃哨兵熔断：先检查 App 是否刚发生闪退，避免无意义重试或 AI 误修 ──
         let crashDetected = false;
         if (!healed && step.command !== 'close' && !entry.canceled && !entry.timedOut) {
-          const crashInfo = await checkRecentCrash({ sinceMs: caseStartedAt - 2000, appName: flowAppId || '' }).catch(() => null);
+          const crashInfo = await checkRecentCrash({
+            platform: req.platform,
+            appId: flowAppId || '',
+            udid: resolvedTarget?.id || '',
+            sinceMs: caseStartedAt - 2000,
+          }).catch(() => null);
           if (crashInfo?.crashed) {
             crashDetected = true;
-            detail = `💥 App 闪退熔断：${crashInfo.summary || crashInfo.process || '检测到最新崩溃日志'}`;
+            detail = `💥 App 闪退熔断：${crashInfo.reason || crashInfo.crashFile || '检测到最新崩溃日志'}`;
             stepRecord.error = detail;
-            write(`  💥 检测到 App 闪退，已触发熔断跳过重试与自愈：${crashInfo.summary || crashInfo.file || ''}\n`);
+            write(`  💥 检测到 App 闪退，已触发熔断跳过重试与自愈：${crashInfo.reason || crashInfo.crashFile || ''}\n`);
           }
         }
 
         // 基础设施级错误（设备不存在/无会话）直接跳过 AI 自愈，避免白等
         const isInfraError = crashDetected || /DEVICE_NOT_FOUND|SESSION_NOT_FOUND|SPAWN_FAILED|AMBIGUOUS_MATCH/i.test(detail);
 
-        // ── 失败时唤醒 AI 自愈（优先 Chat API，未配置则自动走全局 Agent CLI） ─────────
-        if (!healed && aiEnabled && !isInfraError && step.command !== 'close' && healsUsed < maxHeals && !entry.canceled && !entry.timedOut) {
+        // ── 失败时唤醒 AI 自愈（支持单步最多 2 轮接力自愈：如第 1 轮关弹窗、第 2 轮补点被吞的按钮） ──
+        let stepHealAttempts = 0;
+        while (!healed && aiEnabled && !isInfraError && step.command !== 'close' && healsUsed < maxHeals && stepHealAttempts < 2 && !entry.canceled && !entry.timedOut) {
           healsUsed += 1;
-          write(`  🤖 第 ${i + 1} 步失败，唤醒 ${hasChatAi ? 'AI' : '全局 Agent CLI'} 分析现场（${healsUsed}/${maxHeals}）…\n`);
+          stepHealAttempts += 1;
+          write(`  🤖 第 ${i + 1} 步失败，唤醒 ${agentSession ? `常驻 Agent (${resolvedAgentCli?.name || resolvedAgentCli?.provider})` : hasChatAi ? 'AI' : '全局 Agent CLI'} 分析现场（${healsUsed}/${maxHeals}${stepHealAttempts > 1 ? ` · 第 ${stepHealAttempts} 轮接力` : ''}）…\n`);
           try {
-            const snap = await captureInspector(cfg, { platform: req.platform, device: req.device, forAi: hasChatAi });
+            const snap = await captureInspector(cfg, { platform: req.platform, device: req.device, forAi: hasChatAi || Boolean(agentSession) });
             let plan;
-            if (hasChatAi) {
+            if (agentSession) {
+              plan = await agentSession.healFailedStep({
+                flowName: rel,
+                step: { ...stepRecord, raw: step.raw },
+                error: detail,
+                previousSteps: stepResults.map((s) => s.label),
+                elements: snap.elements,
+                imageBase64: snap.image,
+              });
+            } else if (hasChatAi) {
               plan = await healFailedStep(cfg, {
                 flowName: rel,
                 step: { ...stepRecord, raw: step.raw },
@@ -1557,10 +1970,34 @@ export async function runScripts({ cfg, run, entry, write, onStep, aiCache = nul
               const guarded = sanitizeAiAction(plan.action, { elements: snap.elements });
               const actArgs = guarded.args;
               write(`  🤖 AI 清理弹窗：${guarded.command} ${actArgs.join(' ')}\n`);
-              const dismissRes = await execStep(entry, cfg.agentDeviceBin, [guarded.command, ...actArgs, ...commonArgs], {
+              let dismissRes = await execStep(entry, cfg.agentDeviceBin, [guarded.command, ...actArgs, ...commonArgs], {
                 cwd: cfg.rootDir,
                 timeoutMs: 25000,
               });
+              // 兜底 1：若按 label 点击失败，从控件树做忽略大小写匹配并直接点击该控件中心坐标
+              if (dismissRes.code !== 0 && ['press', 'click'].includes(guarded.command)) {
+                const wantLabel = (actArgs.join(' ').match(/label\s*=\s*"([^"]+)"/i)?.[1] || plan.dismissLabel || '').trim().toLowerCase();
+                const hitEl = wantLabel
+                  ? (snap.elements || []).find((el) => el?.rect && String(el.label || '').trim().toLowerCase() === wantLabel)
+                  : null;
+                if (hitEl?.rect) {
+                  const cx = String(Math.round(hitEl.rect.x + hitEl.rect.width / 2));
+                  const cy = String(Math.round(hitEl.rect.y + hitEl.rect.height / 2));
+                  write(`  ↻ 语义点击未命中，改按控件中心坐标补点 (${cx}, ${cy})…\n`);
+                  dismissRes = await execStep(entry, cfg.agentDeviceBin, ['press', cx, cy, ...commonArgs], {
+                    cwd: cfg.rootDir,
+                    timeoutMs: 15000,
+                  });
+                }
+                // 兜底 2：若为常见系统 Alert 按钮（Ok/OK/确定/好/允许），尝试原生 alert accept
+                if (dismissRes.code !== 0 && /^(ok|确定|好|好的|允许|allow|accept|我知道了)$/i.test(wantLabel)) {
+                  write(`  ↻ 尝试原生 alert accept 关闭系统弹窗…\n`);
+                  dismissRes = await execStep(entry, cfg.agentDeviceBin, ['alert', 'accept', ...commonArgs], {
+                    cwd: cfg.rootDir,
+                    timeoutMs: 10000,
+                  });
+                }
+              }
               if (dismissRes.code === 0) {
                 write(`  ↻ 弹窗已关，轮询等待页面稳定并重试第 ${i + 1} 步：${label}\n`);
                 const retryRes = await retryOriginalWithWait();
@@ -1576,6 +2013,10 @@ export async function runScripts({ cfg, run, entry, write, onStep, aiCache = nul
                     mLabel || null,
                   );
                 }
+              } else {
+                const dismissErr = firstFailingLine(dismissRes.stderr) || firstFailingLine(dismissRes.stdout) || `退出码 ${dismissRes.code}`;
+                write(`  ⚠ 清理弹窗动作失败（将反馈给下一轮自愈换招）：${dismissErr}\n`);
+                detail = `${detail} | 上一轮清理弹窗「${guarded.command} ${actArgs.join(' ')}」失败：${dismissErr}`;
               }
             } else if (plan.kind === 'recover_and_retry' && Array.isArray(plan.recoveryActions) && plan.recoveryActions.length) {
               const recList = plan.recoveryActions.slice(0, 4);
@@ -1601,7 +2042,9 @@ export async function runScripts({ cfg, run, entry, write, onStep, aiCache = nul
                   break;
                 }
                 executedLabels.push(recDesc);
-                await new Promise((r) => setTimeout(r, 400));
+                // 弹窗关闭/页面切换动作后给足够退场动画缓冲（750ms），避免下一步点击被半透明遮罩吞掉
+                const settleMs = ['press', 'click', 'back'].includes(guarded.command) ? 750 : 400;
+                await new Promise((r) => setTimeout(r, settleMs));
               }
               if (allRecovered && executedLabels.length) {
                 write(`  ↻ 现场已恢复，轮询等待并重试原本失败的第 ${i + 1} 步：${label}\n`);
@@ -1661,9 +2104,13 @@ export async function runScripts({ cfg, run, entry, write, onStep, aiCache = nul
             } else if (plan.diagnosis) {
               stepRecord.aiDiagnosis = plan.diagnosis;
               detail = `${detail} | AI 诊断：${plan.diagnosis}`;
+              if (plan.kind === 'abort' || plan.kind === 'app_bug') break;
+            } else {
+              break;
             }
           } catch (healErr) {
             write(`  ⚠ AI 自愈调用失败：${healErr.message}\n`);
+            break;
           }
         }
 
@@ -1735,6 +2182,10 @@ export async function runScripts({ cfg, run, entry, write, onStep, aiCache = nul
     steps = origStepsRef;
 
     await stopRecording();
+    if (agentSession) {
+      agentSession.close();
+      agentSession = null;
+    }
 
     // 脚本没走到 close 时补一次尽力而为的收尾
     if (!closed) {

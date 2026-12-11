@@ -1,6 +1,6 @@
 import {
   $, state, esc, toast, api, jsonReq, applyTheme,
-  updateExternalEditorBtnLabel, switchRightTab, nav, uiConfirm,
+  updateExternalEditorBtnLabel, switchRightTab, nav, uiConfirm, uiPrompt,
 } from "./js/core.js";
 import {
   loadFlows, renderFlowTree, showContextMenu, buildFileContextMenuItems, startInlineCreate,
@@ -25,11 +25,13 @@ import {
 import { openExploreModal, handleExploreEvent } from "./js/explore.js";
 import { openAgentCliModal, handleAgentCliEvent, loadAgentCliProvidersUI } from "./js/agent-cli.js";
 import { initProjectsUI, loadProjects, getActiveProject } from "./js/projects.js";
+import { initDevicesViewUI, loadDevicePool } from "./js/devices-view.js";
 
 /* ══ 导航与子标签切换 ═════════════════════════════════════════════ */
 function switchView(name) {
   document.querySelectorAll('.nav-tab').forEach((b) => b.classList.toggle('active', b.dataset.view === name));
   document.querySelectorAll('.view').forEach((v) => v.classList.toggle('active', v.id === `view-${name}`));
+  if (name === 'devices') loadDevicePool(false);
   if (name === 'automation') loadAutomation();
   if (name === 'diff') loadDiffSelectors();
   if (name === 'stats') loadStats();
@@ -79,21 +81,57 @@ async function loadMeta() {
 
 async function loadDevices(refresh = false) {
   try {
-    const data = await api(`/api/devices${refresh ? '?refresh=1' : ''}`);
-    state.devices = data.devices || [];
+    let devices = [];
+    let me = (localStorage.getItem('device_qa_user_name') || 'local').trim().toLowerCase();
+    try {
+      const pool = await api(`/api/devices/pool${refresh ? '?refresh=1' : ''}`);
+      devices = (pool.devices || []).filter((d) => d.booted);
+      if (pool.actor?.name) me = pool.actor.name.toLowerCase();
+    } catch {
+      const data = await api(`/api/devices${refresh ? '?refresh=1' : ''}`);
+      devices = (data.devices || []).filter((d) => d.booted);
+    }
+
+    const myLeased = devices.filter((d) => d.lease && d.lease.owner.toLowerCase() === me);
+    const available = myLeased.length > 0
+      ? myLeased
+      : devices.filter((d) => !d.lease || d.lease.owner.toLowerCase() === me);
+
+    state.devices = available;
+    state.myLeasedDevices = myLeased;
+
     const sel = $('deviceSelect');
     const saved = sel.value || localStorage.getItem('device_qa_last_device') || '';
-    sel.innerHTML = '<option value="">设备：自动选择</option>';
-    for (const d of state.devices) {
-      const opt = document.createElement('option');
-      opt.value = d.name;
-      opt.disabled = !d.booted;
-      opt.textContent = `[${d.platform}] ${d.name}${d.model && d.model !== d.name ? ` · ${d.model}` : ''}${d.booted ? '' : '（未启动）'}`;
-      sel.appendChild(opt);
-    }
-    if (saved && state.devices.some((d) => d.name === saved && d.booted)) {
-      sel.value = saved;
+    sel.innerHTML = '';
+
+    if (myLeased.length > 0) {
+      sel.title = `你当前已占用 ${myLeased.length} 台设备，仅可选择已占用设备（去「设备池」可增减或释放）`;
+      for (const d of myLeased) {
+        const opt = document.createElement('option');
+        opt.value = d.name;
+        opt.textContent = `🔒 [${d.platform}] ${d.name}${d.model && d.model !== d.name ? ` · ${d.model}` : ''}`;
+        sel.appendChild(opt);
+      }
+      if (saved && myLeased.some((d) => d.name === saved)) {
+        sel.value = saved;
+      } else {
+        sel.value = myLeased[0].name;
+        localStorage.setItem('device_qa_last_device', sel.value);
+      }
       syncPlatformWithSelectedDevice();
+    } else {
+      sel.title = '选择目标设备（去「设备池」可占用专属设备）';
+      sel.innerHTML = '<option value="">设备：自动选择</option>';
+      for (const d of available) {
+        const opt = document.createElement('option');
+        opt.value = d.name;
+        opt.textContent = `[${d.platform}] ${d.name}${d.model && d.model !== d.name ? ` · ${d.model}` : ''}`;
+        sel.appendChild(opt);
+      }
+      if (saved && available.some((d) => d.name === saved)) {
+        sel.value = saved;
+        syncPlatformWithSelectedDevice();
+      }
     }
     startLiveMirrorStream();
   } catch {
@@ -118,6 +156,7 @@ $('deviceSelect').addEventListener('change', () => {
 
 nav.switchView = switchView;
 nav.loadMeta = loadMeta;
+nav.loadDevices = loadDevices;
 
 /* ══ SSE 实时事件流 ═══════════════════════════════════════════════ */
 function connectEvents() {
@@ -185,11 +224,17 @@ function connectEvents() {
       handleAgentCliEvent(payload);
       return;
     }
+    if (type === 'device:lease') {
+      loadDevices(false);
+      if ($('view-devices')?.classList.contains('active')) loadDevicePool(false);
+      return;
+    }
     if (type === 'automation:updated') {
       loadAutomation();
       return;
     }
     if (type && type.startsWith('run:')) {
+      if ($('view-devices')?.classList.contains('active')) loadDevicePool(false);
       if (type === 'run:started' && payload?.request?.flows?.[0]) {
         state.runningFlowPath = payload.request.flows[0];
         state.runningLineNo = 1;
@@ -309,6 +354,30 @@ $('freezeAiBtn').onclick = async () => {
   }
 };
 
+$('compileNaturalBtn')?.addEventListener('click', async () => {
+  if (!state.current) return toast('请先选择一个自然语言用例');
+  if (state.dirty) await saveFlow();
+  const defaultOut = state.current.replace(/\.(md|nl)$/i, '.ad');
+  const targetPath = await uiPrompt('转换后的 .ad 脚本保存路径（已命中 AI 缓存的步骤将自动固化为确定性指令）：', defaultOut, {
+    title: '📜 转换为确定性 .ad 脚本',
+    selectBasename: true,
+  });
+  if (!targetPath) return;
+  try {
+    const res = await api('/api/flows/compile-natural', jsonReq('POST', {
+      flow: state.current,
+      platform: $('optPlatform').value,
+      save: true,
+      targetPath,
+    }));
+    await loadFlows();
+    if (res.savedPath) await openFlow(res.savedPath);
+    toast(`📜 已转换生成 ${res.savedPath || targetPath}（共 ${res.stepCount} 步${res.frozenCount ? `，含 ${res.frozenCount} 步缓存固化` : ''}）`);
+  } catch (err) {
+    toast('转换失败：' + err.message);
+  }
+});
+
 $('aiGenFlowBtn').onclick = () => openAgentCliModal({ defaultMode: 'explore' });
 
 $('matrixRunBtn').onclick = async () => {
@@ -426,6 +495,8 @@ renderChips();
 renderGutter();
 loadMeta();
 loadDevices();
+initDevicesViewUI();
+loadDevicePool(false);
 initProjectsUI();
 loadProjects().finally(() => {
   loadFlows().catch(() => {});

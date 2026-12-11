@@ -6,13 +6,70 @@ let activeCliSessionId = null;
 let cliRunning = false;
 let cliConfig = { defaultProvider: '', defaultModels: {} };
 let cliProviders = [];
+let cliStartedAtMs = 0;
+let cliElapsedTimer = null;
+let cliTaskMeta = { providerName: '', model: '', goal: '' };
+let cliLastOutcome = null; // null | { state: 'done'|'failed'|'canceled', summary: string }
+
+function fmtElapsed(ms) {
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  const m = String(Math.floor(sec / 60)).padStart(2, '0');
+  const s = String(sec % 60).padStart(2, '0');
+  return `${m}:${s}`;
+}
+
+function isModalHidden() {
+  return $('agentCliModal')?.classList.contains('hidden');
+}
+
+function updateFloatingDock() {
+  const dock = $('agentCliDock');
+  if (!dock) return;
+  const hiddenModal = isModalHidden();
+
+  if (cliRunning && hiddenModal) {
+    dock.classList.remove('hidden', 'is-done', 'is-failed');
+    dock.classList.add('is-running');
+    const elapsed = cliStartedAtMs ? fmtElapsed(Date.now() - cliStartedAtMs) : '00:00';
+    $('agentCliDockTitle').textContent = `⚡ Agent 后台运行中 · ${cliTaskMeta.providerName || 'CLI'} (${elapsed})`;
+    $('agentCliDockSub').textContent = cliTaskMeta.goal || '正在执行任务，可自由操作其他页面';
+    $('agentCliDockExpandBtn').textContent = '展开';
+    $('agentCliDockStopBtn')?.classList.remove('hidden');
+    $('agentCliDockDismissBtn')?.classList.add('hidden');
+    return;
+  }
+
+  if (!cliRunning && cliLastOutcome && hiddenModal) {
+    dock.classList.remove('hidden', 'is-running', 'is-done', 'is-failed');
+    dock.classList.add(cliLastOutcome.state === 'done' ? 'is-done' : cliLastOutcome.state === 'failed' ? 'is-failed' : 'is-done');
+    $('agentCliDockTitle').textContent = cliLastOutcome.title;
+    $('agentCliDockSub').textContent = cliLastOutcome.sub;
+    $('agentCliDockExpandBtn').textContent = '查看日志';
+    $('agentCliDockStopBtn')?.classList.add('hidden');
+    $('agentCliDockDismissBtn')?.classList.remove('hidden');
+    return;
+  }
+
+  dock.classList.add('hidden');
+}
 
 function setCliRunningUI(isRunning) {
   cliRunning = isRunning;
   if ($('agentCliStartBtn')) $('agentCliStartBtn').disabled = isRunning;
   $('agentCliStopBtn')?.classList.toggle('hidden', !isRunning);
+  $('agentCliMinimizeBtn')?.classList.toggle('hidden', !isRunning);
   if ($('agentCliModeSelect')) $('agentCliModeSelect').disabled = isRunning;
   if ($('agentCliGoal')) $('agentCliGoal').disabled = isRunning;
+  if (isRunning) {
+    cliStartedAtMs = Date.now();
+    cliLastOutcome = null;
+    clearInterval(cliElapsedTimer);
+    cliElapsedTimer = setInterval(updateFloatingDock, 1000);
+  } else {
+    clearInterval(cliElapsedTimer);
+    cliElapsedTimer = null;
+  }
+  updateFloatingDock();
 }
 
 function getGlobalAgentSelection() {
@@ -72,6 +129,10 @@ function syncWorkbenchAndSettingsAgentUI() {
     setProv.value = provider;
     populateSelectModels($('settingsAgentModel'), provider, cliConfig.defaultModels?.[provider] || '');
   }
+  const rtSel = $('settingsAgentRuntimeMode');
+  if (rtSel) {
+    rtSel.value = cliConfig.runtimeMode || 'auto';
+  }
 }
 
 export async function loadAgentCliProvidersUI() {
@@ -100,6 +161,8 @@ function appendCliLog(kind, text) {
 
 export async function openAgentCliModal({ defaultMode = null, goal = null, autoStart = false } = {}) {
   $('agentCliModal').classList.remove('hidden');
+  if (!cliRunning) cliLastOutcome = null;
+  updateFloatingDock();
   const activeProj = getActiveProject();
   if (activeProj && !cliRunning) {
     if (activeProj.appIds?.[0]) $('agentCliAppId').value = activeProj.appIds[0];
@@ -145,12 +208,22 @@ export async function openAgentCliModal({ defaultMode = null, goal = null, autoS
   }
 }
 
+export function minimizeAgentCliToBackground() {
+  $('agentCliModal')?.classList.add('hidden');
+  updateFloatingDock();
+  if (cliRunning) {
+    toast('⚡ Agent CLI 已转入后台运行，可在右下角随时查看进度');
+  }
+}
+
 export async function closeAgentCliModal() {
   if (cliRunning && activeCliSessionId) {
-    if (!(await uiConfirm('Agent CLI 正在运行中，关闭将同时中止任务，确定吗？', { title: '⚠️ 中止 Agent 任务', okText: '中止并关闭', danger: true }))) return;
-    stopAgentCli();
+    // 运行中关闭窗口默认转入后台继续跑，不打断任务（如需中止可点「停止」）
+    minimizeAgentCliToBackground();
+    return;
   }
   $('agentCliModal').classList.add('hidden');
+  updateFloatingDock();
 }
 
 async function startAgentCli() {
@@ -167,6 +240,7 @@ async function startAgentCli() {
   const appId = $('agentCliAppId').value.trim() || activeProj?.appIds?.[0] || '';
   const cwd = $('agentCliCwd').value.trim();
 
+  cliTaskMeta = { providerName, model, goal };
   $('agentCliLog').innerHTML = '';
   appendCliLog(
     'tool',
@@ -211,27 +285,47 @@ export function handleAgentCliEvent(ev) {
   if (ev.type === 'log') {
     appendCliLog(ev.kind || 'stdout', ev.text || '');
   } else if (ev.type === 'done') {
-    setCliRunningUI(false);
-    activeCliSessionId = null;
     const ok = ev.state === 'done';
     const memNote = ev.learnedCount ? ` · 🧠 沉淀 ${ev.learnedCount} 条新记忆` : '';
-    $('agentCliStatusBadge').textContent = ok
+    const statusText = ok
       ? `✅ 任务完成（退出码 ${ev.exitCode ?? 0}${memNote}）`
       : ev.state === 'canceled'
         ? '■ 已手动中止'
         : `❌ 异常结束（退出码 ${ev.exitCode ?? '?'}）`;
+    cliLastOutcome = {
+      state: ok ? 'done' : ev.state === 'canceled' ? 'canceled' : 'failed',
+      title: ok
+        ? `✅ Agent 任务已完成${memNote}`
+        : ev.state === 'canceled'
+          ? '■ Agent 任务已中止'
+          : `❌ Agent 任务异常结束（退出码 ${ev.exitCode ?? '?'}）`,
+      sub: `${cliTaskMeta.providerName || 'Agent'} · ${cliTaskMeta.goal || '点击查看完整日志'}`,
+    };
+    activeCliSessionId = null;
+    setCliRunningUI(false);
+    $('agentCliStatusBadge').textContent = statusText;
     if (ok) {
       loadFlows();
       if (ev.learnedCount) loadProjects();
       toast(`⚡ Agent CLI 任务完成${memNote}`);
+    } else if (isModalHidden()) {
+      toast(cliLastOutcome.title);
     }
   }
 }
 
 $('agentCliStartBtn')?.addEventListener('click', startAgentCli);
 $('agentCliStopBtn')?.addEventListener('click', stopAgentCli);
+$('agentCliMinimizeBtn')?.addEventListener('click', minimizeAgentCliToBackground);
 $('agentCliCloseBtn')?.addEventListener('click', closeAgentCliModal);
 $('agentCliModalBg')?.addEventListener('click', closeAgentCliModal);
+$('agentCliDockOpenArea')?.addEventListener('click', () => openAgentCliModal());
+$('agentCliDockExpandBtn')?.addEventListener('click', () => openAgentCliModal());
+$('agentCliDockStopBtn')?.addEventListener('click', stopAgentCli);
+$('agentCliDockDismissBtn')?.addEventListener('click', () => {
+  cliLastOutcome = null;
+  updateFloatingDock();
+});
 $('agentCliGotoSettingsBtn')?.addEventListener('click', () => {
   $('agentCliModal')?.classList.add('hidden');
   nav.switchView?.('settings');
@@ -245,19 +339,23 @@ $('settingsAgentProvider')?.addEventListener('change', () => {
 $('saveSettingsAgentBtn')?.addEventListener('click', async () => {
   const provider = $('settingsAgentProvider').value;
   const model = $('settingsAgentModel').value;
+  const runtimeMode = $('settingsAgentRuntimeMode')?.value || 'auto';
   try {
     const res = await api('/api/agent-cli/config', jsonReq('PUT', {
       defaultProvider: provider,
       defaultModels: { [provider]: model },
+      runtimeMode,
     }));
     cliConfig = res.config || cliConfig;
     syncWorkbenchAndSettingsAgentUI();
-    toast(`💾 全局默认 Agent 已保存：${provider}${model ? `（${model}）` : '（默认模型）'}`);
+    const modeLabel = runtimeMode === 'agent' ? ' · 常驻 Agent 运行时' : runtimeMode === 'api' ? ' · 仅视觉 API' : ' · 自动切换';
+    toast(`💾 全局默认 Agent 已保存：${provider}${model ? `（${model}）` : '（默认模型）'}${modeLabel}`);
   } catch (err) {
     toast('保存失败：' + err.message);
   }
 });
 $('agentCliClearLogBtn')?.addEventListener('click', () => {
+  cliTaskMeta = { providerName, model, goal };
   $('agentCliLog').innerHTML = '';
 });
 $('agentCliGoal')?.addEventListener('keydown', (e) => {

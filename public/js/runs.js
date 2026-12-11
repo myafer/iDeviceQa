@@ -199,6 +199,8 @@ export async function loadRuns() {
 
         const trig = r.request?.trigger || 'manual';
         const trigLabel = trig === 'schedule' ? '定时' : trig === 'watch' ? '监听' : trig === 'mcp' ? 'MCP' : '手动';
+        const actorName = r.triggeredBy || r.request?.triggeredBy || '';
+        const actorPart = actorName && actorName !== 'local' ? ` · 👤 ${esc(actorName)}` : '';
         const title = r.request?.label || (r.request?.flows || []).map((f) => f.split('/').pop()).join(', ');
 
         const main = document.createElement('div');
@@ -207,7 +209,7 @@ export async function loadRuns() {
           ${badge(r.status)}
           <div style="flex:1; min-width:0">
             <div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:550">${esc(title)}</div>
-            <div class="small muted">${esc(trigLabel)} · ${fmtClock(r.createdAt)} · ${fmtMs(r.durationMs)}</div>
+            <div class="small muted">${esc(trigLabel)}${actorPart} · ${fmtClock(r.createdAt)} · ${fmtMs(r.durationMs)}</div>
           </div>`;
 
         el.append(cb, main);

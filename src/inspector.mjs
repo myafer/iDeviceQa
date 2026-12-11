@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { runCli, extractJson, resolveAutoDevice, resolveDevicePlatform, sessionNameForDevice } from './agentdev.mjs';
-import { tokenize } from './steps.mjs';
+import { tokenize, parseNaturalLine, isNaturalFlowPath } from './steps.mjs';
 import { isAiConfigured, planIntentStep, verifyAssertionStep } from './ai.mjs';
 import { captureFastFrame } from './stream.mjs';
 
@@ -257,7 +257,7 @@ export async function captureInspector(
  * 执行单条交互命令或脚本单行（用于单步调试、录制回放、快捷设备操作）。
  * 支持 ai / ai-assert 单步调试；若因 SESSION_NOT_FOUND 失败且传入了 appId，会自动先 open 再重试一次。
  */
-export async function runInspectorAction(cfg, { platform, device, line, command, args = [], appId = null, timeoutMs = 45000 } = {}) {
+export async function runInspectorAction(cfg, { platform, device, line, command, args = [], appId = null, flow = null, mode = null, timeoutMs = 45000 } = {}) {
   const plat = device
     ? await resolveDevicePlatform(cfg, device, String(platform || cfg.platform || 'ios'))
     : String(platform || cfg.platform || 'ios');
@@ -274,13 +274,23 @@ export async function runInspectorAction(cfg, { platform, device, line, command,
 
   if (line && typeof line === 'string') {
     const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#')) {
-      return { ok: true, skipped: true, durationMs: 0, stdout: '（注释或空行，已跳过）', stderr: '' };
+    const isNatural = mode === 'natural' || isNaturalFlowPath(flow);
+    if (isNatural) {
+      const parsed = parseNaturalLine(trimmed, 1, { defaultAppId: appId });
+      if (!parsed) {
+        return { ok: true, skipped: true, durationMs: 0, stdout: '（标题、注释、元数据或空行，已跳过）', stderr: '' };
+      }
+      cmd = parsed.command;
+      cmdArgs = parsed.args;
+    } else {
+      if (!trimmed || trimmed.startsWith('#')) {
+        return { ok: true, skipped: true, durationMs: 0, stdout: '（注释或空行，已跳过）', stderr: '' };
+      }
+      const tokens = tokenize(trimmed);
+      if (!tokens.length) return { ok: true, skipped: true, durationMs: 0, stdout: '', stderr: '' };
+      cmd = tokens[0];
+      cmdArgs = tokens.slice(1);
     }
-    const tokens = tokenize(trimmed);
-    if (!tokens.length) return { ok: true, skipped: true, durationMs: 0, stdout: '', stderr: '' };
-    cmd = tokens[0];
-    cmdArgs = tokens.slice(1);
   }
 
   if (!cmd) {

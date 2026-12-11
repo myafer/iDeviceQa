@@ -23,6 +23,7 @@
 
     <nav class="nav-tabs" id="mainNav">
       <button class="nav-tab active" data-view="workbench">工作台</button>
+      <button class="nav-tab" data-view="devices">设备池 <span class="pill" id="devicePoolCount">0</span></button>
       <button class="nav-tab" data-view="automation">自动运行 <span class="pill" id="autoCount">0</span></button>
       <button class="nav-tab" data-view="diff">视觉对比</button>
       <button class="nav-tab" data-view="stats">统计看板</button>
@@ -34,6 +35,7 @@
         <span id="runnerLine">空闲</span>
         <button class="danger mini hidden" id="headerCancelBtn">取消</button>
       </div>
+      <button class="ghost mini" id="userIdentityBtn" title="设置当前用户名或专属 API Token（多用户协作标识）">👤 local</button>
       <button class="ghost mini nav-tab" id="settingsTopBtn" data-view="settings" title="设置与 MCP 接入">⚙ 设置</button>
       <button class="ghost mini" id="themeToggleBtn" title="切换浅色 / 深色 / 跟随系统">🌙</button>
     </div>
@@ -49,7 +51,8 @@
           <div class="row gap-xs">
             <button class="ghost mini" id="sidebarProjectMemBtn" title="查看/管理当前项目代码路径与自我进化记忆">🧠 记忆</button>
             <button class="ghost mini" id="newFolderBtn" title="在当前项目下新建文件夹">📁+</button>
-            <button class="mini" id="newFlowBtn">＋ 新建</button>
+            <button class="ghost mini" id="newNaturalFlowBtn" title="新建自然语言测试用例（.md），直接用中文/英文步骤运行">💬+</button>
+            <button class="mini" id="newFlowBtn" title="新建 .ad 脚本用例">＋ 新建</button>
           </div>
         </div>
         <div id="sidebarProjectMeta" class="small muted" style="padding:4px 10px 0; font-size:11px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis"></div>
@@ -78,7 +81,10 @@
       <!-- 中栏：主角实时投屏 + 可按需展开的脚本源码 -->
       <section class="pane pane-center">
         <div class="toolbar">
-          <span class="path" id="currentPath" title="右键打开文件菜单">未选择用例</span>
+          <div class="row gap-xs" style="min-width:0; flex:1; align-items:center">
+            <span class="path" id="currentPath" title="右键打开文件菜单">未选择用例</span>
+            <span class="badge hidden" id="flowModeBadge" style="flex-shrink:0; font-size:11px">💬 自然语言</span>
+          </div>
           <div class="row gap-xs" style="flex-shrink:0">
             <div class="seg" id="centerViewSeg" title="切换主视图：实时投屏（默认）/ 脚本源码 / 分屏对照">
               <button class="seg-btn active" data-cmode="mirror">📱 投屏</button>
@@ -93,6 +99,7 @@
                 <button class="dropdown-item" id="repeatRunBtn">🔁 稳定性压测 ×3</button>
                 <button class="dropdown-item" id="matrixRunBtn">⚡ 多设备并行矩阵跑</button>
                 <button class="dropdown-item" id="freezeAiBtn">🧊 固化 AI 缓存为确定性指令</button>
+                <button class="dropdown-item hidden" id="compileNaturalBtn">📜 转换为确定性 .ad 脚本</button>
               </div>
             </div>
             <button class="mini" id="runBtn">▶ 运行</button>
@@ -159,10 +166,10 @@
             <div class="mirror-bar">
               <div class="row gap-xs">
                 <span class="live-dot paused" id="liveMirrorDot"></span>
-                <div class="seg" id="mirrorInteractSeg" style="background:#18181b; border-color:#27272a">
-                  <button class="seg-btn active" data-mmode="live" style="color:#e4e4e7">📺 直播</button>
-                  <button class="seg-btn" data-mmode="pick" style="color:#e4e4e7">🎯 拾取</button>
-                  <button class="seg-btn" data-mmode="record" style="color:#e4e4e7">⏺ 录制</button>
+                <div class="seg" id="mirrorInteractSeg">
+                  <button class="seg-btn active" data-mmode="live">📺 直播</button>
+                  <button class="seg-btn" data-mmode="pick">🎯 拾取</button>
+                  <button class="seg-btn" data-mmode="record">⏺ 录制</button>
                 </div>
                 <span class="small" id="liveMirrorTitle" style="color:#a1a1aa; font-weight:500">设备实时画面</span>
               </div>
@@ -259,7 +266,85 @@
     </div>
   </main>
 
-  <!-- ══ 视图 2：自动运行（定时巡检 & 监听自动跑） ════════════════════ -->
+  <!-- ══ 视图 2：设备池（设备详情、实时占用锁与多用户远程调用） ═══════════ -->
+  <main class="view" id="view-devices">
+    <div class="page-wrap stack">
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>设备池 & 实时占用状态</h2>
+            <div class="small muted" id="deviceHostInfo">正在读取宿主机与在线设备信息…</div>
+          </div>
+          <div class="row gap-xs">
+            <select id="devicePoolFilterPlatform" style="width:104px">
+              <option value="">全部平台</option>
+              <option value="ios">iOS</option>
+              <option value="android">Android</option>
+              <option value="macos">macOS</option>
+            </select>
+            <select id="devicePoolFilterState" style="width:110px">
+              <option value="">全部状态</option>
+              <option value="idle">🟢 仅空闲</option>
+              <option value="busy">🔵/🟠 仅占用中</option>
+            </select>
+            <input type="text" id="devicePoolSearch" placeholder="搜索设备名 / UDID…" style="width:170px" />
+            <button class="mini" id="devicePoolRefreshBtn">↻ 刷新设备</button>
+          </div>
+        </div>
+        <div class="card-body stack">
+          <div class="kpi-grid" id="devicePoolKpis"></div>
+          <div class="device-pool-grid" id="devicePoolGrid"></div>
+        </div>
+      </section>
+
+      <div class="two-col">
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>团队多用户 & 专属 API Token</h2>
+              <div class="small muted">为不同成员或 CI 流水线分配独立身份与 Token；调用接口时自动记录发起人与设备归属</div>
+            </div>
+          </div>
+          <div class="card-body stack">
+            <form id="createUserForm" class="row gap-xs">
+              <input type="text" id="newUserName" placeholder="成员名，如 alice / ci-ios" required style="flex:1" />
+              <select id="newUserRole" style="width:110px">
+                <option value="member">普通成员</option>
+                <option value="admin">管理员</option>
+              </select>
+              <button type="submit" class="mini">＋ 添加成员</button>
+            </form>
+            <div id="newUserTokenBanner" class="hidden"></div>
+            <div id="userList" class="stack"></div>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>多用户脚本远程调用示例</h2>
+              <div class="small muted">多用户并发调用不同设备自动并行；同一设备脚本自动排队，被他人锁定调试时返回 409 保护现场</div>
+            </div>
+            <div class="seg" id="remoteSnippetLangSeg">
+              <button class="seg-btn active" data-lang="curl">cURL</button>
+              <button class="seg-btn" data-lang="node">Node.js</button>
+              <button class="seg-btn" data-lang="python">Python</button>
+            </div>
+          </div>
+          <div class="card-body stack">
+            <div class="row gap-xs" style="flex-wrap:wrap">
+              <select id="snippetDeviceSelect" style="flex:1; min-width:140px"><option value="">自动分配空闲设备</option></select>
+              <select id="snippetFlowSelect" style="flex:1; min-width:150px"><option value="examples/demo.ad">examples/demo.ad</option></select>
+              <button class="ghost mini" id="copyRemoteSnippetBtn">📋 复制代码</button>
+            </div>
+            <pre class="code-box mono small" id="remoteSnippetBox" style="margin:0; padding:12px; border-radius:8px; overflow:auto; max-height:240px"></pre>
+          </div>
+        </section>
+      </div>
+    </div>
+  </main>
+
+  <!-- ══ 视图 3：自动运行（定时巡检 & 监听自动跑） ════════════════════ -->
   <main class="view" id="view-automation">
     <div class="page-wrap two-col">
       <section class="card">
@@ -442,12 +527,12 @@
 
   <!-- ══ 视图 5：设置页（含 MCP 接入） ══════════════════════════════ -->
   <main class="view" id="view-settings">
-    <div class="page-wrap stack" style="margin-bottom:14px">
+    <div class="page-wrap two-col" style="margin-bottom:14px">
       <section class="card">
         <div class="card-head">
           <div>
             <h2>⚡ 本机 AI Agent CLI 与默认模型</h2>
-            <div class="small muted">探索、写脚本、找茬与排障统一调度本机 Agent CLI（自动挂载 device-qa MCP、项目源码与进化记忆）</div>
+            <div class="small muted">探索、写脚本、找茬及常驻运行时统一调度本机 Agent CLI（自动挂载 device-qa MCP）</div>
           </div>
           <button class="ghost mini" id="settingsOpenAgentCliBtn">打开 Agent 控制台</button>
         </div>
@@ -464,10 +549,47 @@
             <label>默认模型（按引擎自动切换可选列表）
               <select id="settingsAgentModel"></select>
             </label>
+            <label class="span-2">脚本运行时 AI 引擎（<code>ai</code> 意图 / <code>ai-assert</code> 断言 / 失败自愈）
+              <select id="settingsAgentRuntimeMode">
+                <option value="auto">自动（优先轻量视觉 API，未配 Key 时自动走本机常驻 Agent 会话）</option>
+                <option value="agent">⚡ 优先本机常驻 Agent 会话（免视觉 Key · 单进程复用至用例结束）</option>
+                <option value="api">仅使用轻量视觉大模型 API（需在右侧配置 Key）</option>
+              </select>
+            </label>
             <div class="span-2 row" style="justify-content:flex-end">
               <button id="saveSettingsAgentBtn">💾 保存默认 Agent 与模型</button>
             </div>
           </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>🧠 轻量视觉大模型 API（OpenAI 兼容）</h2>
+            <div class="small muted">单步 1.5–3s 极速看图判断，用于 <code>ai</code> / <code>ai-assert</code> / 自愈与视觉语义 Diff</div>
+          </div>
+          <span class="badge canceled" id="aiConfigStatus">未配置 Key</span>
+        </div>
+        <div class="card-body stack">
+          <form id="aiConfigForm" class="form-grid">
+            <label class="span-2">API Base URL
+              <input type="text" id="aiBaseUrl" placeholder="https://api.openai.com/v1" />
+            </label>
+            <label>模型名称（支持视觉输入）
+              <input type="text" id="aiModel" placeholder="如：gpt-4o-mini / qwen-vl-max" />
+            </label>
+            <label>单用例最大自愈次数
+              <input type="number" id="aiMaxHeals" min="0" max="10" value="2" />
+            </label>
+            <label class="span-2">API Key（留空则保持已保存的 Key 不变）
+              <input type="password" id="aiApiKey" placeholder="sk-..." autocomplete="off" />
+            </label>
+            <div class="span-2 row between" style="align-items:center">
+              <label class="row"><input type="checkbox" id="aiEnabled" checked /> <span>启用轻量视觉 API</span></label>
+              <button type="submit">💾 保存视觉 API 配置</button>
+            </div>
+          </form>
         </div>
       </section>
     </div>
@@ -770,6 +892,7 @@
       <div class="row gap-xs">
         <button class="mini" id="agentCliStartBtn">派发任务</button>
         <button class="danger mini hidden" id="agentCliStopBtn">停止</button>
+        <button class="ghost mini hidden" id="agentCliMinimizeBtn" title="收起弹窗到后台继续运行，不中断任务">🗕 后台运行</button>
         <button class="ghost mini" id="agentCliCloseBtn">关闭</button>
       </div>
     </div>
@@ -885,6 +1008,46 @@
         </div>
       </form>
     </div>
+  </div>
+</div>
+
+<!-- 👤 当前用户身份弹窗 -->
+<div class="lightbox hidden" id="userIdentityModal" style="z-index:1070">
+  <div class="lightbox-backdrop" id="userIdentityModalBg"></div>
+  <div class="lightbox-dialog" style="width:min(460px, 92vw)">
+    <div class="lightbox-head">
+      <strong>👤 当前操作者身份（多用户协作）</strong>
+      <button class="ghost mini" id="userIdentityCloseBtn">关闭</button>
+    </div>
+    <form id="userIdentityForm" class="stack" style="padding:14px 16px">
+      <div class="small muted">设置后，你在工作台提交脚本、占用设备调试都会以该身份记录；若服务端开启了 Token 鉴权，可粘贴你的专属 API Token。</div>
+      <label class="stack" style="gap:4px">
+        <span class="small">你的名称（通过 <code>X-QA-User</code> 发送）</span>
+        <input type="text" id="identityNameInput" placeholder="如：alice / zhangsan" />
+      </label>
+      <label class="stack" style="gap:4px">
+        <span class="small">专属 API Token（可选，通过 <code>Authorization: Bearer</code> 发送）</span>
+        <input type="password" id="identityTokenInput" placeholder="dqa_..." autocomplete="off" />
+      </label>
+      <div class="row" style="justify-content:flex-end; gap:8px; margin-top:4px">
+        <button type="button" class="ghost mini" id="identityClearBtn">清空恢复默认</button>
+        <button type="submit" class="mini">保存身份</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- ⚡ Agent CLI 后台运行悬浮状态胶囊 -->
+<div class="agent-cli-dock hidden" id="agentCliDock" role="status" aria-live="polite">
+  <span class="dock-dot" id="agentCliDockDot"></span>
+  <div class="dock-body" id="agentCliDockOpenArea" title="点击展开 Agent CLI 窗口查看详细日志">
+    <div class="dock-title" id="agentCliDockTitle">Agent 运行中…</div>
+    <div class="dock-sub small muted" id="agentCliDockSub">后台执行中，可自由操作其他页面</div>
+  </div>
+  <div class="row gap-xs" style="flex-shrink:0">
+    <button class="ghost mini" id="agentCliDockExpandBtn">展开</button>
+    <button class="danger mini hidden" id="agentCliDockStopBtn">停止</button>
+    <button class="ghost mini hidden" id="agentCliDockDismissBtn" title="关闭提示">✕</button>
   </div>
 </div>
 

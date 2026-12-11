@@ -1,9 +1,33 @@
 import {
-  $, state, CHIPS, esc, fmtMs, notice, toast, api, jsonReq,
+  $, state, CHIPS, NATURAL_CHIPS, isNaturalFlowPath, esc, fmtMs, notice, toast, api, jsonReq,
   isQiFxEnabled, switchRightTab, uiConfirm,
 } from "./core.js";
 import { loadFlows, renderFlowTree } from "./flows.js";
 import { captureScreen } from "./inspector.js";
+
+function isCurrentNatural() {
+  return isNaturalFlowPath(state.current, $('code')?.value || '');
+}
+
+function syncFlowModeUi() {
+  const natural = isCurrentNatural();
+  const badgeEl = $('flowModeBadge');
+  if (badgeEl) {
+    badgeEl.classList.toggle('hidden', !state.current);
+    badgeEl.textContent = natural ? '💬 自然语言' : '📜 脚本';
+    badgeEl.title = natural
+      ? '自然语言模式：直接用中文/英文步骤运行，自动直译确定性动作 + AI 意图/断言'
+      : '脚本模式：.ad 确定性指令脚本';
+  }
+  $('compileNaturalBtn')?.classList.toggle('hidden', !natural);
+  const codeEl = $('code');
+  if (codeEl) {
+    codeEl.placeholder = natural
+      ? '# 自然语言测试用例（直接用中文/英文写步骤即可运行）\n应用: com.example.app\n\n1. 打开应用 com.example.app\n2. 点击底部「我的」\n3. 验证：页面显示用户头像和「设置」入口\n4. 关闭应用'
+      : 'open com.example.app\n# 支持 # 注释（⌘/ 切换注释）\nwait \'label="首页"\' 20000\npress \'label="我的"\'\nclose';
+  }
+  renderChips();
+}
 
 export function closeEditor() {
   state.current = null;
@@ -12,6 +36,7 @@ export function closeEditor() {
   state.lineStatus.clear();
   $('currentPath').textContent = '未选择用例';
   $('code').value = '';
+  syncFlowModeUi();
   renderGutter();
   $('editorStatus').innerHTML = '';
   renderFlowTree();
@@ -28,6 +53,7 @@ export async function openFlow(flowPath) {
   $('currentPath').textContent = flowPath;
   $('code').value = data.content;
   state.lineStats = {};
+  syncFlowModeUi();
   renderFlowTree();
   await validateNow(true);
   renderGutter();
@@ -80,12 +106,49 @@ export function highlightAdLine(line) {
   return out;
 }
 
+function isNaturalNonStepLine(raw) {
+  if (!raw) return true;
+  if (raw.startsWith('#') || raw.startsWith('>') || raw.startsWith('```') || /^[-*_]{3,}$/.test(raw)) return true;
+  const clean = raw
+    .replace(/^[-*•]\s*\[[ xX]\]\s*/, '')
+    .replace(/^[-*•]\s+/, '')
+    .replace(/^(?:(?:步骤|Step)\s*)?\d+\s*[.、:：)\]]\s*/i, '')
+    .trim();
+  if (!clean) return true;
+  if (/^(?:\*\*)?(?:应用|App|APP|appId|包名|Bundle\s*ID|标签|Tags?|说明|描述|备注|前置条件|前提)(?:\*\*)?\s*[:：]/i.test(clean)) return true;
+  return false;
+}
+
+export function highlightNaturalLine(line) {
+  if (!line) return '';
+  const trimmed = line.trim();
+  if (trimmed.startsWith('#') || trimmed.startsWith('>') || trimmed.startsWith('```') || /^[-*_]{3,}$/.test(trimmed)) {
+    return `<span class="tok-comment">${esc(line)}</span>`;
+  }
+  const clean = trimmed
+    .replace(/^[-*•]\s*\[[ xX]\]\s*/, '')
+    .replace(/^[-*•]\s+/, '')
+    .replace(/^(?:(?:步骤|Step)\s*)?\d+\s*[.、:：)\]]\s*/i, '')
+    .trim();
+  if (/^(?:\*\*)?(?:应用|App|APP|appId|包名|Bundle\s*ID|标签|Tags?|说明|描述|备注|前置条件|前提)(?:\*\*)?\s*[:：]/i.test(clean)) {
+    return `<span class="tok-var">${esc(line)}</span>`;
+  }
+  if (/^(?:\*\*)?(?:断言|验证|检查|校验|预期|期望|确保|确认|assert|verify|expect|check)/i.test(clean)) {
+    return `<span class="tok-ai">${esc(line)}</span>`;
+  }
+  if (/^(?:打开|启动|关闭|退出|等待|等|休眠|向下|向上|向左|向右|往下|往上|上滑|下拉|返回|回到桌面|截图|open|close|wait|scroll|back|home)\b/i.test(clean)) {
+    return `<span class="tok-cmd">${esc(line)}</span>`;
+  }
+  return `<span class="tok-str">${esc(line)}</span>`;
+}
+
 export function renderCodeHighlight() {
   const hl = $('codeHighlight');
   const code = $('code');
   if (!hl || !code) return;
   const lines = code.value.split('\n');
-  hl.innerHTML = lines.map(highlightAdLine).join('\n') + '\n';
+  const natural = isCurrentNatural();
+  hl.innerHTML = lines.map(natural ? highlightNaturalLine : highlightAdLine).join('\n') + '\n';
   hl.scrollTop = code.scrollTop;
   hl.scrollLeft = code.scrollLeft;
 }
@@ -95,12 +158,17 @@ export function renderGutter() {
   renderCodeHighlight();
   const lines = $('code').value.split('\n');
   const gutter = $('gutter');
+  const natural = isCurrentNatural();
   gutter.innerHTML = '';
   let stepNo = 0;
+  let inCodeBlock = false;
   for (let i = 0; i < Math.max(lines.length, 1); i += 1) {
     const lineNo = i + 1;
     const raw = (lines[i] || '').trim();
-    const isStep = Boolean(raw && !raw.startsWith('#'));
+    if (natural && raw.startsWith('```')) inCodeBlock = !inCodeBlock;
+    const isStep = natural
+      ? !inCodeBlock && !isNaturalNonStepLine(raw)
+      : Boolean(raw && !raw.startsWith('#'));
     if (isStep) stepNo += 1;
     const curStep = isStep ? stepNo : null;
     const row = document.createElement('div');
@@ -151,8 +219,11 @@ export function renderGutter() {
 }
 
 export function detectAppIdFromEditor() {
-  const m = ($('code').value || '').match(/^\s*open\s+([^\s'"]+)/m);
-  return m ? m[1] : null;
+  const txt = $('code').value || '';
+  const m = txt.match(/^\s*open\s+([^\s'"]+)/m);
+  if (m) return m[1];
+  const nl = txt.match(/(?:应用|App|APP|appId|包名|打开应用|启动)\s*[:：]?\s*`?([A-Za-z][A-Za-z0-9_.-]*\.[A-Za-z0-9_.-]+)`?/i);
+  return nl ? nl[1] : null;
 }
 
 /* ══ 动态能量连线：左侧执行中脚本 → 中间代码区当前行 ═════════════ */
@@ -334,6 +405,8 @@ export async function runSingleLine(lineNo, rawText) {
   try {
     const res = await api('/api/inspector/action', jsonReq('POST', {
       line,
+      flow: state.current || null,
+      mode: isCurrentNatural() ? 'natural' : 'script',
       appId: detectAppIdFromEditor(),
       platform: $('optPlatform').value,
       device: $('deviceSelect').value || null,
@@ -397,8 +470,9 @@ $('code').addEventListener('keydown', (e) => {
 });
 
 export function renderChips() {
+  const list = isCurrentNatural() ? NATURAL_CHIPS : CHIPS;
   $('chips').innerHTML = '';
-  for (const c of CHIPS) {
+  for (const c of list) {
     const b = document.createElement('span');
     b.className = 'chip';
     b.textContent = c.label;
@@ -442,7 +516,11 @@ export async function saveFlow() {
 
 export async function validateNow(silent) {
   try {
-    const data = await api('/api/flows/validate', jsonReq('POST', { content: $('code').value }));
+    const data = await api('/api/flows/validate', jsonReq('POST', {
+      content: $('code').value,
+      path: state.current || null,
+      defaultAppId: detectAppIdFromEditor(),
+    }));
     renderValidation(data);
   } catch (err) {
     if (!silent) $('editorStatus').innerHTML = notice('fail', '校验失败：' + err.message);
@@ -458,7 +536,19 @@ export function renderValidation(v) {
   const parts = [];
   if (v?.errors?.length) parts.push(notice('fail', v.errors.join('；')));
   if (v?.warnings?.length) parts.push(notice('warn', v.warnings.join('；')));
-  if (!parts.length && v) parts.push(notice('ok', `${v.stepCount} 步，语法通过（支持 # 注释与单步执行）`));
+  if (!parts.length && v) {
+    if (v.mode === 'natural' && v.naturalSummary) {
+      const s = v.naturalSummary;
+      parts.push(
+        notice(
+          'ok',
+          `💬 自然语言模式 · 共 ${v.stepCount} 步（确定性直译 ${s.direct} 步 · AI 意图 ${s.intent} 步 · AI 断言 ${s.assert} 步）`,
+        ),
+      );
+    } else {
+      parts.push(notice('ok', `${v.stepCount} 步，语法通过（支持 # 注释与单步执行）`));
+    }
+  }
   $('editorStatus').innerHTML = parts.join('<div style="height:6px"></div>');
 }
 

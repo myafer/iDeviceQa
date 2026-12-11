@@ -48,12 +48,13 @@ function getDefaultTargetDir() {
 }
 
 export async function moveOrRenameFlow(fromPath, defaultTarget) {
-  const to = await uiPrompt('修改文件名或移动目录（如 新目录/用例名.ad）：', defaultTarget || fromPath, {
+  const to = await uiPrompt('修改文件名或移动目录（支持 .ad / .md / .nl）：', defaultTarget || fromPath, {
     title: '✎ 重命名 / 移动用例',
     selectBasename: true,
   });
   if (!to || to === fromPath) return;
-  const normalized = /\.(ad|ya?ml)$/i.test(to) ? to : `${to}.ad`;
+  const origExt = (fromPath.match(/\.(ad|ya?ml|md|nl)$/i)?.[0]) || '.ad';
+  const normalized = /\.(ad|ya?ml|md|nl)$/i.test(to) ? to : `${to}${origExt}`;
   try {
     await api('/api/flows/rename', jsonReq('POST', { from: fromPath, to: normalized }));
     if (state.current === fromPath) {
@@ -323,13 +324,18 @@ function renderInlineCreateRow(parentDir, kind, depth) {
   row.style.paddingLeft = `${8 + depth * 14}px`;
 
   const icon = document.createElement('span');
-  icon.textContent = kind === 'folder' ? '📁' : '📄';
+  icon.textContent = kind === 'folder' ? '📁' : kind === 'natural' ? '💬' : '📄';
   icon.style.fontSize = '12px';
 
   const input = document.createElement('input');
   input.type = 'text';
   input.className = 'inline-rename-input';
-  input.placeholder = kind === 'folder' ? '文件夹名（支持 a/b）…' : '用例名（如 login.ad）…';
+  input.placeholder =
+    kind === 'folder'
+      ? '文件夹名（支持 a/b）…'
+      : kind === 'natural'
+        ? '自然语言用例名（如 登录验收.md）…'
+        : '用例名（如 login.ad 或 验收.md）…';
   let done = false;
 
   const finish = async (save) => {
@@ -349,17 +355,21 @@ function renderInlineCreateRow(parentDir, kind, depth) {
         await loadFlows();
         toast(`📁 已创建文件夹 ${raw}`);
       } else {
-        const fileName = /\.(ad|ya?ml)$/i.test(raw) ? raw : `${raw}.ad`;
+        const isNatural = kind === 'natural' || /\.(md|nl)$/i.test(raw);
+        const fileName = /\.(ad|ya?ml|md|nl)$/i.test(raw) ? raw : `${raw}${isNatural ? '.md' : '.ad'}`;
         const target = parentDir ? `${parentDir}/${fileName}` : fileName;
         const activeProj = getActiveProj();
         const defaultApp = activeProj?.appIds?.[0] || 'com.example.app';
+        const template = isNatural
+          ? `# ${fileName.replace(/\.(md|nl)$/i, '')}\n应用: ${defaultApp}\n\n1. 打开应用 ${defaultApp}\n2. 等待 2 秒\n3. 如果出现活动弹窗或权限提示就关闭它\n4. 验证：首页内容正常展示且无异常弹窗\n5. 关闭应用\n`
+          : `open ${defaultApp}\nwait 'label="学习"' 20000\nclose\n`;
         await api('/api/flows/' + encodeURIComponent(target), jsonReq('PUT', {
-          content: `open ${defaultApp}\nwait 'label="学习"' 20000\nclose\n`,
+          content: template,
         }));
         focusedNode = { kind: 'file', path: target };
         await loadFlows();
         openFlow(target);
-        toast(`📄 已创建用例 ${fileName}`);
+        toast(`${isNatural ? '💬' : '📄'} 已创建用例 ${fileName}`);
       }
     } catch (err) {
       toast('创建失败：' + err.message);
@@ -397,7 +407,12 @@ export function renderFlowTree() {
   });
 
   const statsByFlow = new Map();
-  for (const sf of state.stats?.flows || []) statsByFlow.set(sf.name, sf);
+  for (const sf of state.stats?.flows || []) {
+    const rawName = String(sf.name || '').replace(/\\/g, '/').replace(/^\/+/, '');
+    if (rawName) statsByFlow.set(rawName, sf);
+    const baseKey = rawName.replace(/\s+\[(?:第\d+\/\d+轮|数据#\d+)\].*$/, '');
+    if (baseKey && !statsByFlow.has(baseKey)) statsByFlow.set(baseKey, sf);
+  }
 
   const visibleFolders = q ? [] : (state.flowFolders || []);
   const tree = buildNestedTree(filtered, visibleFolders, baseDir);
@@ -440,10 +455,23 @@ export function renderFlowTree() {
     box.innerHTML = '';
 
     const renderFileRow = (f, depth) => {
-      const st = statsByFlow.get(f.name);
-      const dotCls = !st ? '' : st.passRate === 100 ? 'on' : st.passRate >= 50 ? 'warn' : 'bad';
-      const item = document.createElement('div');
+      const normPath = String(f.path || '').replace(/\\/g, '/').replace(/^\/+/, '');
+      const st = statsByFlow.get(normPath) || statsByFlow.get(f.name);
       const isExecuting = state.runningFlowPath === f.path;
+      const dotCls = isExecuting
+        ? 'busy'
+        : !st
+          ? ''
+          : st.lastStatus === 'failed'
+            ? 'bad'
+            : st.lastStatus === 'passed'
+              ? (st.flaky || st.passRate < 80 ? 'warn' : 'on')
+              : st.passRate === 100
+                ? 'on'
+                : st.passRate >= 50
+                  ? 'warn'
+                  : 'bad';
+      const item = document.createElement('div');
       const isFocused = focusedNode?.kind === 'file' && focusedNode.path === f.path;
       item.className = `flow-item${state.current === f.path ? ' active' : ''}${isExecuting ? ' executing' : ''}${isFocused ? ' focused' : ''}`;
       item.style.paddingLeft = `${10 + depth * 14}px`;
@@ -471,16 +499,23 @@ export function renderFlowTree() {
 
       const dot = document.createElement('span');
       dot.className = `dot ${dotCls}`;
+      dot.title = isExecuting
+        ? '执行中'
+        : !st
+          ? '尚未运行'
+          : `最近：${st.lastStatus === 'passed' ? '通过' : st.lastStatus === 'failed' ? '失败' : st.lastStatus || '未知'} · 历史通过率 ${st.passRate}%（${st.passed}/${st.total}）`;
 
+      const isNat = /\.(md|nl)$/i.test(f.path);
       const nameEl = document.createElement('span');
       nameEl.className = 'name';
       const displayName = f.path.split('/').pop() || f.path;
-      nameEl.textContent = displayName;
+      nameEl.textContent = isNat ? `💬 ${displayName}` : `📜 ${displayName}`;
       nameEl.ondblclick = (ev) => {
         ev.stopPropagation();
         const parent = f.path.includes('/') ? f.path.slice(0, f.path.lastIndexOf('/')) : '';
         startInlineRename(nameEl, displayName, async (nextName) => {
-          const clean = /\.(ad|ya?ml)$/i.test(nextName) ? nextName : `${nextName}.ad`;
+          const origExt = (f.path.match(/\.(ad|ya?ml|md|nl)$/i)?.[0]) || '.ad';
+          const clean = /\.(ad|ya?ml|md|nl)$/i.test(nextName) ? nextName : `${nextName}${origExt}`;
           const targetPath = parent ? `${parent}/${clean}` : clean;
           try {
             await api('/api/flows/rename', jsonReq('POST', { from: f.path, to: targetPath }));
@@ -788,7 +823,7 @@ export function openQuickOpen() {
       row.className = `quick-open-item${i === activeIdx ? ' active' : ''}`;
       const base = f.path.split('/').pop();
       const dir = f.path.includes('/') ? f.path.slice(0, f.path.lastIndexOf('/')) : '';
-      row.innerHTML = `<span>📄 ${esc(base)}</span><span class="quick-open-path">${esc(dir)}</span>`;
+      row.innerHTML = `<span>${/\.(md|nl)$/i.test(f.path) ? '💬' : '📜'} ${esc(base)}</span><span class="quick-open-path">${esc(dir)}</span>`;
       row.onclick = () => {
         close();
         focusedNode = { kind: 'file', path: f.path };
@@ -841,3 +876,4 @@ export async function loadFlows() {
 }
 
 $('newFolderBtn')?.addEventListener('click', () => startInlineCreate(null, 'folder'));
+$('newNaturalFlowBtn')?.addEventListener('click', () => startInlineCreate(null, 'natural'));

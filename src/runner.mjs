@@ -19,7 +19,7 @@ function httpError(status, code, message) {
 }
 
 /** 按设备维度并行调度：同一台设备严格串行，不同设备（如 iPhone + iPad）可并发执行 */
-export function createRunner({ cfg, store, aiCache = null, knowledge = null, projects = null, onFinished = null }) {
+export function createRunner({ cfg, store, aiCache = null, knowledge = null, projects = null, devicePool = null, onFinished = null }) {
   /** @type {Map<string, { active: any, queue: any[] }>} */
   const workers = new Map();
 
@@ -111,8 +111,18 @@ export function createRunner({ cfg, store, aiCache = null, knowledge = null, pro
       }
     }
 
+    const triggeredBy = raw.triggeredBy ? String(raw.triggeredBy).trim().slice(0, 48)
+      : raw.user ? String(raw.user).trim().slice(0, 48)
+      : null;
+    const targetDevice = raw.device ? String(raw.device) : cfg.device || null;
+
+    if (devicePool) {
+      devicePool.checkSubmitAllowed(targetDevice, raw._actor || { name: triggeredBy || 'local' }, { force: Boolean(raw.force) });
+    }
+
     const request = {
       projectId,
+      triggeredBy,
       label: raw.label ? String(raw.label).slice(0, 120) : null,
       trigger: raw.trigger ? String(raw.trigger).slice(0, 32) : 'manual',
       meta: raw.meta && typeof raw.meta === 'object' ? raw.meta : null,
@@ -121,7 +131,7 @@ export function createRunner({ cfg, store, aiCache = null, knowledge = null, pro
       engine,
       engineRequested,
       engineNote,
-      device: raw.device ? String(raw.device) : cfg.device || null,
+      device: targetDevice,
       retries,
       repeat: Math.min(Math.max(Number(raw.repeat ?? 1) || 1, 1), 10),
       cleanLaunch: raw.cleanLaunch !== false,
@@ -185,7 +195,8 @@ export function createRunner({ cfg, store, aiCache = null, knowledge = null, pro
 
   async function execute(slotKey, slot, run) {
     const req = run.request;
-    const engine = req.engine;
+    const hasNaturalFlow = Array.isArray(req.flowPaths) && req.flowPaths.some((p) => /\.(md|nl)$/i.test(String(p)));
+    const engine = hasNaturalFlow && req.engine === 'test' ? 'steps' : req.engine;
 
     // 未显式指定设备时自动挑第一台已启动设备；显式指定设备时自动对齐其真实平台（如 Android 真机）
     if (!req.device) {
@@ -534,5 +545,43 @@ export function createRunner({ cfg, store, aiCache = null, knowledge = null, pro
     };
   }
 
-  return { submit, submitMatrix, cancel, cancelAll, rerun, snapshot };
+  function detailedSlots() {
+    const out = [];
+    for (const [slotKey, slot] of workers.entries()) {
+      const colonIdx = slotKey.indexOf(':');
+      const slotPlatform = colonIdx >= 0 ? slotKey.slice(0, colonIdx) : null;
+      const slotDevice = colonIdx >= 0 ? slotKey.slice(colonIdx + 1) : slotKey;
+      const activeRun = slot.active?.run || null;
+      out.push({
+        slotKey,
+        platform: slotPlatform,
+        device: slotDevice === '__auto__' ? null : slotDevice,
+        active: activeRun
+          ? {
+              runId: activeRun.id,
+              device: activeRun.device || activeRun.request?.device || null,
+              platform: activeRun.platform || activeRun.request?.platform || slotPlatform,
+              flows: activeRun.request?.flows || [],
+              label: activeRun.request?.label || null,
+              triggeredBy: activeRun.triggeredBy || activeRun.request?.triggeredBy || 'local',
+              startedAt: activeRun.startedAt || activeRun.createdAt,
+              projectId: activeRun.projectId || null,
+            }
+          : null,
+        queue: slot.queue.map((r) => ({
+          runId: r.id,
+          device: r.device || r.request?.device || null,
+          platform: r.platform || r.request?.platform || slotPlatform,
+          flows: r.request?.flows || [],
+          label: r.request?.label || null,
+          triggeredBy: r.triggeredBy || r.request?.triggeredBy || 'local',
+          createdAt: r.createdAt,
+          projectId: r.projectId || null,
+        })),
+      });
+    }
+    return out;
+  }
+
+  return { submit, submitMatrix, cancel, cancelAll, rerun, snapshot, detailedSlots };
 }

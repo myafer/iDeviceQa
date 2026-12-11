@@ -101,7 +101,7 @@ function execQuick(bin, args, timeoutMs = 2500) {
  * 1. 扫描 macOS ~/Library/Logs/DiagnosticReports/*.ips 在 sinceMs 之后新生成的崩溃报告；
  * 2. 若在 iOS 模拟器且指定了 appId，可选检查进程是否已异常退出。
  */
-export async function checkRecentCrash({ platform = 'ios', appId = '', sinceMs = Date.now() - 60000, crashDir = null, skipProcessProbe = false } = {}) {
+export async function checkRecentCrash({ platform = 'ios', appId = '', udid = '', sinceMs = Date.now() - 60000, crashDir = null, skipProcessProbe = false } = {}) {
   const result = { crashed: false, reason: null, crashFile: null, excerpt: null };
   const appToken = String(appId || '')
     .split('.')
@@ -123,41 +123,57 @@ export async function checkRecentCrash({ platform = 'ios', appId = '', sinceMs =
         .filter((f) => f.mtimeMs >= sinceMs)
         .sort((a, b) => b.mtimeMs - a.mtimeMs);
 
+      // 安全防误杀：真实系统目录下必须提供 appToken 精确匹配，绝不拿无关系统进程（Spotlight/Siri 等）的 .ips 误判 App 闪退
       const matched = appToken
         ? files.find((f) => f.name.toLowerCase().includes(appToken))
-        : files[0];
+        : crashDir
+          ? files[0]
+          : null;
 
       if (matched) {
         let excerpt = '';
+        let bundleMatches = !appId || !appToken;
         try {
           const raw = fs.readFileSync(matched.full, 'utf8').slice(0, 2000);
           const firstLine = raw.split('\n')[0] || '';
           try {
             const hdr = JSON.parse(firstLine);
             excerpt = [hdr.app_name, hdr.bundleID, hdr.bug_type ? `bug_type=${hdr.bug_type}` : ''].filter(Boolean).join(' · ');
+            if (appId && hdr.bundleID) {
+              bundleMatches = hdr.bundleID.toLowerCase() === appId.toLowerCase();
+            } else {
+              bundleMatches = true;
+            }
           } catch {
             excerpt = raw.split('\n').slice(0, 4).join(' ').slice(0, 180);
+            bundleMatches = true;
           }
         } catch {
-          /* ignore */
+          bundleMatches = true;
         }
-        result.crashed = true;
-        result.crashFile = matched.name;
-        result.excerpt = excerpt || matched.name;
-        result.reason = `检测到系统新生成崩溃日志 ${matched.name}${excerpt ? `（${excerpt}）` : ''}`;
-        return result;
+        if (bundleMatches) {
+          result.crashed = true;
+          result.crashFile = matched.name;
+          result.excerpt = excerpt || matched.name;
+          result.reason = `检测到系统新生成崩溃日志 ${matched.name}${excerpt ? `（${excerpt}）` : ''}`;
+          return result;
+        }
       }
     } catch {
       /* 权限不足或目录不可读时静默跳过 */
     }
   }
 
-  // 2) 若在 iOS 模拟器且未禁用检查，顺手验证进程存活
+  // 2) 若在 iOS 模拟器且未禁用检查，仅针对精确的目标模拟器 UDID 验证进程存活
+  //    绝不对多台同时开机的模拟器盲查 `booted`（否则跑 iPad 时会查到 iPhone 进程列表导致 100% 误杀！）
   if (!skipProcessProbe && platform === 'ios' && appId && process.platform === 'darwin' && !crashDir && process.env.DEVICE_QA_DISABLE_CRASH_PROBE !== '1') {
-    const res = await execQuick('xcrun', ['simctl', 'spawn', 'booted', 'launchctl', 'list'], 2000);
-    if (res.ok && res.stdout && !res.stdout.includes(appId)) {
-      result.crashed = true;
-      result.reason = `目标应用 ${appId} 进程已不在模拟器中运行（疑似闪退或被关闭）`;
+    const targetSim = String(udid || '').trim();
+    if (targetSim) {
+      const res = await execQuick('xcrun', ['simctl', 'spawn', targetSim, 'launchctl', 'list'], 2000);
+      if (res.ok && res.stdout && !res.stdout.includes(appId)) {
+        result.crashed = true;
+        result.reason = `目标应用 ${appId} 进程已不在模拟器 (${targetSim.slice(0, 8)}) 中运行（疑似闪退或被关闭）`;
+      }
     }
   }
 

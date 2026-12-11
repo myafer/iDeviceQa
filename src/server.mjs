@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process';
 import { bus, publish } from './bus.mjs';
 import { listDevices, listFlows, listFlowFolders, invalidateDeviceCache, runCli } from './agentdev.mjs';
 import { getProjectGitContext } from './projects.mjs';
-import { parseScript } from './steps.mjs';
+import { parseScript, isNaturalScript, compileNaturalToAd } from './steps.mjs';
 import { captureInspector, runInspectorAction } from './inspector.mjs';
 import { captureFastFrame, handleDeviceMjpegStream } from './stream.mjs';
 import { isAiConfigured, generateFlowScript, repairFlowFromRun, compareScreenshotsSemantically } from './ai.mjs';
@@ -15,6 +15,7 @@ import { detectAgentClis, createAgentCliManager, createAgentCliConfig } from './
 import { formatActionLine } from './ai-cache.mjs';
 import { renderOfflineHtmlReport } from './report.mjs';
 import { createMcpHandler, MCP_TOOLS } from './mcp-core.mjs';
+import { createDevicePool } from './devices-pool.mjs';
 import { writeFileAtomic, writeJsonAtomic } from './fs-utils.mjs';
 
 const SECURITY_HEADERS = {
@@ -39,7 +40,7 @@ function isLoopbackRemote(req) {
   return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
 }
 
-const WRITABLE_EXT = new Set(['.ad', '.yaml', '.yml']);
+const WRITABLE_EXT = new Set(['.ad', '.yaml', '.yml', '.md', '.nl']);
 
 const KNOWN_COMMANDS = new Set([
   'open', 'install', 'install-from-source', 'devices', 'apps', 'boot', 'close', 'screenshot',
@@ -52,20 +53,31 @@ const KNOWN_COMMANDS = new Set([
 ]);
 
 /** 页面保存/校验时给即时反馈，避免「写完了跑起来才发现语法不对」 */
-export function validateScript(content) {
+export function validateScript(content, options = {}) {
   const errors = [];
   const warnings = [];
   const lineErrors = [];
+  const filePath = options.filePath || null;
+  const natural = isNaturalScript(content, filePath);
   let steps = [];
   try {
-    steps = parseScript(content);
+    steps = parseScript(content, { filePath, defaultAppId: options.defaultAppId || null });
   } catch (err) {
     errors.push(`解析失败: ${err.message}`);
   }
 
+  let directCount = 0;
+  let intentCount = 0;
+  let assertCount = 0;
+
   steps.forEach((step, i) => {
     const stepNo = i + 1;
     const lineNo = step.line || stepNo;
+    if (natural) {
+      if (step.command === 'ai') intentCount += 1;
+      else if (step.command === 'ai-assert') assertCount += 1;
+      else directCount += 1;
+    }
     if (!KNOWN_COMMANDS.has(step.command)) {
       const msg = `第 ${lineNo} 行：未知命令 \`${step.command}\``;
       errors.push(msg);
@@ -96,18 +108,30 @@ export function validateScript(content) {
     }
   });
 
-  if (!steps.length) errors.push('脚本是空的');
-  if (steps.length && steps[steps.length - 1].command !== 'close') {
-    warnings.push('最后一步不是 close，会话可能继续占着设备');
-  }
-  if (steps.length && !['open', 'include', 'runFlow', 'reset-app', 'hook'].includes(steps[0].command)) {
-    warnings.push('第一步不是 open（或 include/runFlow/reset-app/hook），流程通常会因为找不到 App 界面而失败');
+  if (!steps.length) errors.push(natural ? '自然语言用例里还没有可执行步骤' : '脚本是空的');
+  if (!natural) {
+    if (steps.length && steps[steps.length - 1].command !== 'close') {
+      warnings.push('最后一步不是 close，会话可能继续占着设备');
+    }
+    if (steps.length && !['open', 'include', 'runFlow', 'reset-app', 'hook'].includes(steps[0].command)) {
+      warnings.push('第一步不是 open（或 include/runFlow/reset-app/hook），流程通常会因为找不到 App 界面而失败');
+    }
+  } else if (steps.length && !steps.some((s) => ['open', 'include', 'runFlow', 'reset-app', 'hook'].includes(s.command))) {
+    warnings.push('未显式指定目标应用（可在顶部写 `应用: com.example.app` 或第 1 步写 `打开应用 com.example.app`，若已在当前项目配置 App ID 运行时也会自动识别）');
   }
 
   return {
     ok: errors.length === 0,
+    mode: natural ? 'natural' : 'script',
     stepCount: steps.length,
-    steps: steps.map((s, i) => ({ index: i + 1, line: s.line || i + 1, command: s.command, args: s.args })),
+    naturalSummary: natural ? { direct: directCount, intent: intentCount, assert: assertCount } : null,
+    steps: steps.map((s, i) => ({
+      index: i + 1,
+      line: s.line || i + 1,
+      command: s.command,
+      args: s.args,
+      naturalKind: s.naturalKind || null,
+    })),
     errors,
     lineErrors,
     warnings,
@@ -252,7 +276,8 @@ function safeJoin(base, relative) {
   return target;
 }
 
-export function createServer({ cfg, store, runner, automation, profiles, notifier, aiCache = null, knowledge = null, projects = null }) {
+export function createServer({ cfg, store, runner, automation, profiles, notifier, aiCache = null, knowledge = null, projects = null, devicePool = null }) {
+  const pool = devicePool || createDevicePool({ dataDir: cfg.runsDir });
   const startedAt = new Date();
   const mcp = createMcpHandler({ cfg, store, runner });
   const exploreMgr = createExploreManager();
@@ -295,15 +320,25 @@ export function createServer({ cfg, store, runner, automation, profiles, notifie
   bus.on('event', onBusEvent);
 
   function authorized(req, url, { allowQueryToken = false } = {}) {
-    if (!cfg.token) return true;
     const header = req.headers.authorization || '';
-    if (header.startsWith('Bearer ')) {
-      return timingSafeTokenEqual(header.slice(7), cfg.token);
+    let token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+    if (!token && allowQueryToken && url) {
+      token = (url.searchParams.get('token') || '').trim();
     }
-    if (allowQueryToken && url) {
-      const qToken = url.searchParams.get('token');
-      if (qToken) return timingSafeTokenEqual(qToken, cfg.token);
+    if (token) {
+      const matchedUser = pool.matchUserToken(token);
+      if (matchedUser) {
+        req.qaUser = matchedUser;
+        return true;
+      }
+      if (cfg.token && timingSafeTokenEqual(token, cfg.token)) {
+        return true;
+      }
+      // 提供了无效 Token 且开启了全局鉴权时拒绝
+      if (cfg.token) return false;
+      return true;
     }
+    if (!cfg.token) return true;
     return false;
   }
 
@@ -984,6 +1019,68 @@ export function createServer({ cfg, store, runner, automation, profiles, notifie
         return sendJson(res, 200, result);
       }
 
+      if (req.method === 'GET' && pathname === '/api/me') {
+        return sendJson(res, 200, { actor: pool.resolveActor(req) });
+      }
+
+      if (req.method === 'GET' && pathname === '/api/devices/pool') {
+        if (url.searchParams.get('refresh') === '1') invalidateDeviceCache();
+        const result = await listDevices(cfg, { maxAgeMs: url.searchParams.get('refresh') === '1' ? 0 : 10000 });
+        const rawDevices = Array.isArray(result?.devices) ? result.devices : [];
+        const runnerSlots = typeof runner.detailedSlots === 'function' ? runner.detailedSlots() : [];
+        const recentRuns = store.list(200);
+        const snapshot = pool.buildPoolSnapshot({ cfg, rawDevices, runnerSlots, recentRuns });
+        return sendJson(res, 200, {
+          ...snapshot,
+          actor: pool.resolveActor(req),
+          deviceError: result?.error || null,
+        });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/devices/lease') {
+        const body = await readBody(req);
+        const actor = pool.resolveActor(req, body);
+        const lease = pool.acquireLease({
+          device: body.device,
+          platform: body.platform || null,
+          actor,
+          ttlMinutes: body.ttlMinutes,
+          note: body.note || '',
+          force: Boolean(body.force),
+        });
+        return sendJson(res, 200, { lease, actor });
+      }
+
+      if (req.method === 'DELETE' && pathname === '/api/devices/lease') {
+        const body = await readBody(req).catch(() => ({}));
+        const device = body.device || url.searchParams.get('device') || '';
+        const force = Boolean(body.force || url.searchParams.get('force') === '1');
+        const actor = pool.resolveActor(req, body);
+        const result = pool.releaseLease({ device, actor, force });
+        return sendJson(res, 200, { ...result, actor });
+      }
+
+      if (req.method === 'GET' && pathname === '/api/users') {
+        return sendJson(res, 200, {
+          users: pool.listUsers({ includeToken: false }),
+          actor: pool.resolveActor(req),
+          lanBaseUrl: cfg.lanBaseUrl || `http://127.0.0.1:${cfg.port}`,
+        });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/users') {
+        const body = await readBody(req);
+        const created = pool.createUser({ name: body.name, role: body.role });
+        return sendJson(res, 201, { user: created });
+      }
+
+      if (req.method === 'DELETE' && pathname.startsWith('/api/users/')) {
+        const id = decodeURIComponent(pathname.slice('/api/users/'.length));
+        const deleted = pool.deleteUser(id);
+        if (!deleted) return sendJson(res, 404, { error: 'USER_NOT_FOUND', message: '用户不存在' });
+        return sendJson(res, 200, { deleted: true, id });
+      }
+
       if (req.method === 'GET' && pathname === '/api/flows') {
         return sendJson(res, 200, { flows: listFlows(cfg), folders: listFlowFolders(cfg) });
       }
@@ -1033,10 +1130,58 @@ export function createServer({ cfg, store, runner, automation, profiles, notifie
         });
       }
 
+      // ── 自然语言用例一键编译/固化为确定性 .ad 脚本 ────────────────
+      if (req.method === 'POST' && pathname === '/api/flows/compile-natural') {
+        const body = await readBody(req, 2 * 1024 * 1024);
+        const rel = String(body.flow || '').trim();
+        const platform = String(body.platform || cfg.platform || 'ios');
+        let content = typeof body.content === 'string' ? body.content : null;
+        if (content === null && rel) {
+          const srcAbs = safeJoin(cfg.flowsDir, rel);
+          if (!srcAbs || !fs.existsSync(srcAbs)) {
+            return sendJson(res, 404, { error: 'FLOW_NOT_FOUND', message: `找不到用例 ${rel}` });
+          }
+          content = fs.readFileSync(srcAbs, 'utf8');
+        }
+        if (content === null) {
+          return sendJson(res, 400, { error: 'CONTENT_REQUIRED', message: '缺少自然语言用例内容或 flow 路径' });
+        }
+        const matchedProj = projects && rel ? projects.resolve({ flowPath: rel }) : null;
+        const compiled = compileNaturalToAd(content, {
+          defaultAppId: body.defaultAppId || matchedProj?.appIds?.[0] || null,
+          aiCache,
+          flow: rel || null,
+          platform,
+          formatActionLine,
+        });
+        let savedPath = null;
+        if (body.save && (body.targetPath || rel)) {
+          const outRel = String(body.targetPath || rel.replace(/\.(md|nl)$/i, '.ad')).trim();
+          const finalRel = /\.ad$/i.test(outRel) ? outRel : `${outRel}.ad`;
+          const dstAbs = safeJoin(cfg.flowsDir, finalRel);
+          if (!dstAbs) return sendJson(res, 400, { error: 'BAD_PATH', message: '目标路径非法' });
+          writeFileAtomic(dstAbs, compiled.script);
+          savedPath = finalRel;
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          ...compiled,
+          savedPath,
+          validation: validateScript(compiled.script, { filePath: savedPath || 'compiled.ad' }),
+        });
+      }
+
       // ── 用例编辑（页面直接写测试用例） ─────────────────────────
       if (req.method === 'POST' && pathname === '/api/flows/validate') {
         const body = await readBody(req);
-        return sendJson(res, 200, validateScript(String(body.content || '')));
+        return sendJson(
+          res,
+          200,
+          validateScript(String(body.content || ''), {
+            filePath: body.path || body.filePath || null,
+            defaultAppId: body.defaultAppId || null,
+          }),
+        );
       }
 
       if (req.method === 'POST' && pathname === '/api/flows/rename') {
@@ -1255,7 +1400,7 @@ export function createServer({ cfg, store, runner, automation, profiles, notifie
           return sendJson(res, 200, {
             path: rel,
             size: fs.statSync(target).size,
-            validation: validateScript(body.content),
+            validation: validateScript(body.content, { filePath: rel }),
           });
         }
 
@@ -1271,6 +1416,9 @@ export function createServer({ cfg, store, runner, automation, profiles, notifie
       // ── 运行 ──────────────────────────────────────────────────
       if (req.method === 'POST' && pathname === '/api/runs') {
         const body = await readBody(req);
+        const actor = pool.resolveActor(req, body);
+        body.triggeredBy = actor.name;
+        body._actor = actor;
         if (profiles && body.profileId) {
           const resolved = profiles.resolve(body.profileId);
           body.env = { ...resolved.env, ...(body.env || {}) };
@@ -1282,6 +1430,9 @@ export function createServer({ cfg, store, runner, automation, profiles, notifie
 
       if (req.method === 'POST' && pathname === '/api/runs/matrix') {
         const body = await readBody(req);
+        const actor = pool.resolveActor(req, body);
+        body.triggeredBy = actor.name;
+        body._actor = actor;
         if (profiles && body.profileId) {
           const resolved = profiles.resolve(body.profileId);
           body.env = { ...resolved.env, ...(body.env || {}) };

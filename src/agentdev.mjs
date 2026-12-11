@@ -127,7 +127,7 @@ export async function resolveDevicePlatform(cfg, deviceName, fallbackPlatform) {
   return fallbackPlatform;
 }
 
-const FLOW_EXTS = new Set(['.ad', '.yaml', '.yml']);
+const FLOW_EXTS = new Set(['.ad', '.yaml', '.yml', '.md', '.nl']);
 
 /** 递归收集流程文件 */
 export function collectFlows(dir) {
@@ -171,6 +171,8 @@ export function listFlows(cfg) {
         path: rel.split(path.sep).join('/'),
         absolutePath: full,
         name: path.basename(rel, path.extname(rel)),
+        ext: path.extname(rel).toLowerCase(),
+        mode: ['.md', '.nl'].includes(path.extname(rel).toLowerCase()) ? 'natural' : 'script',
         group: parts.length > 1 ? parts[0] : 'root',
         size: fs.statSync(full).size,
       };

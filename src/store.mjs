@@ -135,6 +135,7 @@ export class RunStore {
     const run = {
       id,
       projectId: request.projectId || null,
+      triggeredBy: request.triggeredBy || null,
       dir,
       artifactsDir,
       junitPath: path.join(dir, 'junit.xml'),
